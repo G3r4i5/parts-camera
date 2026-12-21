@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#13202A">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<title>Farm Maintenance</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header id="top">
+  <div class="topbar">
+    <button class="iconbtn" id="backBtn" data-act="back" aria-label="Back" hidden><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <div class="titles"><div class="eyebrow" id="eyebrow">Farm maintenance</div><h1 id="title">Today</h1></div>
+    <button class="syncpill" id="syncPill" data-act="go" data-to="sync" aria-label="Sync status"></button>
+  </div>
+</header>
+<main id="main" tabindex="-1"></main>
+<nav id="tabs" aria-label="Sections of the app">
+  <a href="#today" data-tab="today"><svg viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg><span>Today</span></a>
+  <a href="#equip" data-tab="equip"><svg viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h10"/></svg><span>Equipment</span></a>
+  <a href="#rounds" data-tab="rounds"><svg viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 9h6M9 13h6M9 17h3"/></svg><span>Rounds</span></a>
+  <a href="#stock" data-tab="stock"><svg viewBox="0 0 24 24"><path d="M3 8l9-5 9 5-9 5-9-5zM3 8v8l9 5 9-5V8"/></svg><span>Stock</span></a>
+  <a href="#more" data-tab="more"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg><span>More</span></a>
+</nav>
+<button id="fab" data-act="fab" aria-label="Quick add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+<div id="layer" hidden></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="camIn" accept="image/*" capture="environment" class="sr" tabindex="-1" aria-hidden="true">
+<input type="file" id="galIn" accept="image/*" multiple class="sr" tabindex="-1" aria-hidden="true">
+<input type="file" id="fileIn" accept=".json,.zip,application/json,application/zip" class="sr" tabindex="-1" aria-hidden="true">
+<script src="../jszip.min.js" defer></script>
+<script src="app.js" defer></script>
+</body>
+</html>
