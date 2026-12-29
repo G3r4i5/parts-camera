@@ -2,7 +2,7 @@
    Everything is stored on the phone (IndexedDB). Google Drive is an optional backup
    that photos and data are sent to when there is signal. */
 'use strict';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -97,7 +97,7 @@ function rebuild(){
   for(const it of S.items.values()){ if(it.deleted) continue; const k=it.parentId||'root:'+it.catId; if(!D.kids.has(k)) D.kids.set(k, []); D.kids.get(k).push(it); }
   for(const l of D.kids.values()) l.sort(byItem);
   for(const lg of S.logs.values()){ if(lg.deleted || lg.kind!=='check') continue;
-    for(const tid of (lg.taskIds||[])){ const p=D.last.get(tid); if(!p || p.at < lg.at) D.last.set(tid, lg); } }
+    for(const tid of (lg.taskIds||[])) for(const k of [tid, tid+'@'+(lg.loc||'')]){ const p=D.last.get(k); if(!p || p.at < lg.at) D.last.set(k, lg); } }
 }
 const collator = new Intl.Collator(undefined, {numeric:true, sensitivity:'base'});
 function byItem(a,b){ return (a.order??1e6)-(b.order??1e6) || collator.compare(a.ref||'~', b.ref||'~') || collator.compare(a.name, b.name); }
@@ -106,14 +106,29 @@ const topOf = catId => D.kids.get('root:'+catId) || [];
 function pathOf(it){ const p=[]; let x=it; let guard=0; while(x && guard++<20){ p.unshift(x); x = x.parentId ? ITEM(x.parentId) : null; } return p; }
 function pathText(it, skipSelf){ const p=pathOf(it); if(skipSelf) p.pop(); return p.map(x=>x.name).join(' › '); }
 function descendants(it, out=[]){ for(const k of kidsOf(it)){ out.push(k); descendants(k, out); } return out; }
-function itemLoc(it){ let x=it, g=0; while(x && g++<20){ if(x.loc) return x.loc; x = x.parentId ? ITEM(x.parentId) : null; } return ''; }
+function ownLocs(it){ return (it.locs && it.locs.length) ? it.locs.filter(id=>LOC(id) && !LOC(id).deleted) : (it.loc ? [it.loc] : []); }
+function itemLocs(it){ let x=it, g=0; while(x && g++<20){ const l=ownLocs(x); if(l.length) return l; x = x.parentId ? ITEM(x.parentId) : null; } return []; }
+function itemLoc(it){ return itemLocs(it)[0] || ''; }
+const locShort = it => itemLocs(it).map(id=>(LOC(id)||{}).short||'').filter(Boolean).join(' + ');
+const locNames = it => itemLocs(it).map(id=>(LOC(id)||{}).name||'').filter(Boolean).join(', ');
+/* ---- stock: on the part itself, or per variant (e.g. bent hook / round hook) ---- */
+const variantsOf = it => (it.variants||[]).filter(v=>!v.deleted);
+function stockOf(it, vid){ if(vid){ return variantsOf(it).find(v=>v.id===vid) || null; } return it.stock || null; }
+function stockTotal(it){ const vs=variantsOf(it); if(vs.length) return vs.some(v=>v.qty!=null) ? vs.reduce((a,v)=>a+(+v.qty||0),0) : null; return it.stock && it.stock.qty!=null ? it.stock.qty : null; }
+const lowOne = s => s && s.min!=null && (+s.qty||0) <= s.min;
+function isLow(it){ const vs=variantsOf(it); if(vs.length) return vs.some(lowOne) || (it.stock && it.stock.min!=null && (stockTotal(it)||0) <= it.stock.min); return lowOne(it.stock); }
+const hasStock = it => variantsOf(it).length>0 || (it.stock && (it.stock.qty!=null || it.stock.track));
+const storesOf = it => [...new Set((variantsOf(it).length ? variantsOf(it) : [it.stock||{}]).map(s=>s.store).filter(Boolean))];
 function itemCat(it){ const p=pathOf(it); return p.length ? p[0].catId : it.catId; }
 
 /* ---- due dates ---- */
 function intervalDays(t){ if(!t.every || t.unit==='asneeded') return null; return t.every * ({day:1, week:7, month:30.44, year:365.25}[t.unit]||1); }
 function addInterval(d, n, unit){ const x=new Date(d); if(unit==='day') x.setDate(x.getDate()+n); else if(unit==='week') x.setDate(x.getDate()+7*n); else if(unit==='month') x.setMonth(x.getMonth()+n); else if(unit==='year') x.setFullYear(x.getFullYear()+n); return x; }
-function taskState(it, t){
-  const last = D.last.get(t.id) || null, days = intervalDays(t);
+/* A part used in several places (e.g. both parlours) is tracked per place. A check logged
+   without a place counts for every place. */
+function lastFor(t, loc){ if(!loc) return D.last.get(t.id) || null; const a=D.last.get(t.id+'@'+loc), b=D.last.get(t.id+'@'); return (a && (!b || a.at>b.at)) ? a : (b||null); }
+function taskState(it, t, loc){
+  const last = lastFor(t, loc), days = intervalDays(t);
   if(days==null) return {st:'none', last, next:null, days:null};
   if(!last) return {st:'new', last:null, next:null, days:null};
   const next = sod(addInterval(sod(last.at), t.every, t.unit)), today = sod(new Date());
@@ -122,7 +137,9 @@ function taskState(it, t){
   return {st: left<0 ? 'over' : left<=win ? 'due' : 'ok', last, next, days:left};
 }
 function bucketOf(t){ const d=intervalDays(t); if(d==null) return 'asneeded'; return BUCKETS.find(b=>b.max>=0 && d<=b.max+0.5).id; }
-function allTasks(){ const out=[]; for(const it of S.items.values()){ if(it.deleted) continue; for(const t of (it.tasks||[])) out.push({it, t, ...taskState(it,t)}); } return out; }
+function tasksOf(it){ const L=itemLocs(it), out=[]; for(const t of (it.tasks||[])){ if(L.length>1) L.forEach(loc=>out.push({it, t, loc, ...taskState(it,t,loc)})); else out.push({it, t, loc:'', ...taskState(it,t)}); } return out; }
+function allTasks(){ const out=[]; for(const it of S.items.values()){ if(it.deleted) continue; out.push(...tasksOf(it)); } return out; }
+const taskMatch = (x, loc) => loc==='all' || (x.loc ? x.loc===loc : locMatch(x.it, loc));
 function dueList(){
   if(D.dueCache) return D.dueCache;
   const all = allTasks();
@@ -135,10 +152,11 @@ function dueList(){
   return D.dueCache;
 }
 function itemWorst(it){ let w=null; const rank={over:3,due:2,new:1,ok:0,none:-1};
-  for(const x of [it, ...descendants(it)]) for(const t of (x.tasks||[])){ const s=taskState(x,t).st; if(w==null || rank[s]>rank[w]) w=s; } return w; }
+  for(const x of [it, ...descendants(it)]) for(const e of tasksOf(x)){ const s=e.st; if(w==null || rank[s]>rank[w]) w=s; } return w; }
 const openFaults = () => live(S.logs).filter(l=>l.kind==='fault' && l.status!=='closed').sort((a,b)=>a.urgency===b.urgency ? (a.at<b.at?1:-1) : (a.urgency==='now'?-1:b.urgency==='now'?1:a.urgency==='week'?-1:1));
-const photosOf = (itemId) => live(S.photos).filter(p=>p.itemId===itemId && !p.logId).sort((a,b)=>(b.cover?1:0)-(a.cover?1:0) || (a.takenAt<b.takenAt?1:-1));
+const photosOf = (itemId) => live(S.photos).filter(p=>p.itemId===itemId && !p.logId && !p.variantId).sort((a,b)=>(b.cover?1:0)-(a.cover?1:0) || (a.takenAt<b.takenAt?1:-1));
 const photosOfLog = logId => live(S.photos).filter(p=>p.logId===logId);
+const photosOfVariant = vid => live(S.photos).filter(p=>p.variantId===vid).sort((a,b)=>a.takenAt<b.takenAt?1:-1);
 function coverOf(it){ const ps=photosOf(it.id); return ps[0] || null; }
 
 /* ---- saving ---- */
@@ -172,7 +190,7 @@ async function takeFiles(files){
   if(files.length>1) toast(`Saving ${files.length} photos…`);
   for(const f of files){
     let r; try{ r = await shrink(f); }catch(e){ toast('That photo could not be read.'); continue; }
-    const p = {id:uid(), itemId:t.itemId||null, logId:t.logId||null, takenAt:nowISO(), caption:'', blob:r.blob, thumb:r.thumb, w:r.w, h:r.h, bytes:r.blob.size, by:S.settings.name||'', driveId:null};
+    const p = {id:uid(), itemId:t.itemId||null, logId:t.logId||null, variantId:t.variantId||null, takenAt:nowISO(), caption:'', blob:r.blob, thumb:r.thumb, w:r.w, h:r.h, bytes:r.blob.size, by:S.settings.name||'', driveId:null};
     await savePhoto(p); made.push(p);
   }
   if(made.length){ askPersist(); if(t.then) t.then(made); else { toast(made.length===1 ? 'Photo saved' : `${made.length} photos saved`); render(); } }
@@ -215,26 +233,26 @@ function stTag(x){
 }
 const everyText = t => t.unit==='asneeded' || !t.every ? 'As needed' : t.every===1 ? `Every ${UNITS[t.unit]}` : `Every ${t.every} ${UNITS[t.unit]}s`;
 function thumbHTML(it){ const p = it && coverOf(it); return p ? `<img class="thumb" src="${thumbURL(p)}" alt="" loading="lazy">` : `<span class="thumb">${ICON.part}</span>`; }
-const locTag = id => { const l=LOC(id); return l ? `<span class="tag">${esc(l.short||l.name)}</span>` : ''; };
+const locTag = x => { const ids = Array.isArray(x) ? x : (x ? [x] : []); const t = ids.map(id=>{ const l=LOC(id); return l ? (l.short||l.name) : ''; }).filter(Boolean).join(' + '); return t ? `<span class="tag">${esc(t)}</span>` : ''; };
 function taskRow(x, opts={}){
   const {it, t} = x;
   return `<li><div class="task">
-    <button class="check ${x.st==='ok'&&opts.ticks?'done':''}" data-act="quickdone" data-item="${it.id}" data-task="${t.id}" aria-label="Mark done: ${esc(t.what)}">${ICON.check}</button>
-    <button class="grow" style="all:unset;flex:1;min-width:0;cursor:pointer" data-act="log" data-item="${it.id}" data-task="${t.id}">
-      <div class="loc">${esc(pathText(it))}${itemLoc(it)?' · '+esc((LOC(itemLoc(it))||{}).short||''):''}</div>
+    <button class="check ${x.st==='ok'&&opts.ticks?'done':''}" data-act="quickdone" data-item="${it.id}" data-task="${t.id}" data-loc="${x.loc||''}" aria-label="Mark done: ${esc(t.what)}">${ICON.check}</button>
+    <button class="grow" style="all:unset;flex:1;min-width:0;cursor:pointer" data-act="log" data-item="${it.id}" data-task="${t.id}" data-loc="${x.loc||''}">
+      <div class="loc">${esc(pathText(it))}${x.loc?' · '+esc((LOC(x.loc)||{}).short||''):locShort(it)?' · '+esc(locShort(it)):''}</div>
       <div class="what">${esc(t.what)}</div>
       <div class="meta">${esc(everyText(t))}${x.last?` · last ${esc(fmtWhen(x.last.at))}${x.last.result&&x.last.result!=='ok'?' ('+esc(RESULTS[x.last.result]?.label||'')+')':''}`:''}</div>
       <div class="badges">${stTag(x)}</div>
     </button></div></li>`;
 }
-const locMatch = (it, loc) => loc==='all' || itemLoc(it)===loc || (!itemLoc(it) && loc!=='none');
+const locMatch = (it, loc) => { if(loc==='all') return true; const l=itemLocs(it); return !l.length || l.includes(loc); };
 function locChips(cur, act){ const L=locs(); if(!L.length) return ''; return `<div class="chips">${[{id:'all',name:'All places'}].concat(L).map(l=>`<button class="chip ${cur===l.id?'on':''}" data-act="${act}" data-v="${l.id}">${esc(l.short||l.name)}</button>`).join('')}</div>`; }
 
 /* ---- Today ---- */
 function vToday(){
   const d = dueList(), F = openFaults(), inbox = live(S.photos).filter(p=>!p.itemId&&!p.logId);
   if(!S.items.size || !live(S.items).length) return {title:'Today', html: setupHTML()};
-  const lf = x => locMatch(x.it, ui.loc);
+  const lf = x => taskMatch(x, ui.loc);
   const over = d.over.filter(lf), due = d.due.filter(lf), longNew = d.longNew.filter(lf);
   const doneToday = live(S.logs).filter(l=>l.kind==='check' && sod(l.at).getTime()===sod(new Date()).getTime());
   let h = banners();
@@ -249,13 +267,16 @@ function vToday(){
   h += `<div class="sec" id="s-due"><h2>Due now</h2><span class="count">${due.length}</span></div>`;
   h += due.length ? `<div class="card"><ul class="list">${due.slice(0,80).map(x=>taskRow(x)).join('')}</ul></div>${due.length>80?`<p class="fine">Showing 80 of ${due.length}. Use Rounds to see them all.</p>`:''}` : `<div class="card empty">Nothing due right now.</div>`;
   if(longNew.length) h += `<details class="more"><summary>${plural(longNew.length,'longer-interval check')} not done yet</summary><p class="fine">These get a due date once you've done them the first time. Tick the ones you've already done recently, or work through them in Rounds.</p><div class="card"><ul class="list">${longNew.slice(0,150).map(x=>taskRow(x)).join('')}</ul></div></details>`;
-  if(doneToday.length) h += `<div class="sec"><h2>Done today</h2><span class="count">${doneToday.length}</span></div><div class="card">${doneToday.sort((a,b)=>a.at<b.at?1:-1).slice(0,30).map(histRow).join('')}</div>`;
+  if(doneToday.length) h += `<div class="sec"><h2>Done today</h2><span class="count">${doneToday.length}</span></div><div class="card">${doneToday.sort((a,b)=>a.at<b.at?1:-1).slice(0,30).map(l=>histRow(l,true)).join('')}</div>`;
   if(inbox.length) h += `<div class="banner info" style="margin-top:14px"><span class="grow">${plural(inbox.length,'photo')} not linked to a part yet.</span><a class="btn small ghost" href="#inbox">Sort</a></div>`;
   return {title:'Today', eyebrow: new Date().toLocaleDateString(undefined,{weekday:'long', day:'numeric', month:'long'}), html:h};
 }
 function banners(){
   let h='';
   if(!S.settings.name) h += `<div class="banner info"><span class="grow">Add your name so your checks are signed.</span><button class="btn small ghost" data-act="setname">Add name</button></div>`;
+  const hasData = live(S.logs).length || live(S.photos).length;
+  const lastB = [S.settings.lastBackup, S.settings.lastDataUpload].filter(Boolean).sort().pop();
+  if(hasData && (!lastB || Date.now()-new Date(lastB) > 7*DAY)) h += `<div class="banner warn"><span class="grow">${lastB?`Last backup ${esc(fmtWhen(lastB))}.`:'Your checks and photos are only on this phone.'} Make a backup in case the phone is lost.</span><a class="btn small ghost" href="#sync">Back up</a></div>`;
   if(S.settings.updateReady) h += `<div class="banner info"><span class="grow">A new version of the app is ready.</span><button class="btn small" data-act="reload">Update</button></div>`;
   return h;
 }
@@ -281,7 +302,7 @@ function vEquip(){
   }
   const C = cats();
   h += `<div class="cats">${C.map(c=>{ const tops=topOf(c.id), all=tops.flatMap(t=>[t,...descendants(t)]);
-    let over=0, due=0; all.forEach(it=>(it.tasks||[]).forEach(t=>{ const s=taskState(it,t).st; if(s==='over') over++; else if(s==='due') due++; }));
+    let over=0, due=0; all.forEach(it=>tasksOf(it).forEach(e=>{ if(e.st==='over') over++; else if(e.st==='due') due++; }));
     return `<a class="cat" style="--c:${esc(c.color)}" href="#cat/${c.id}"><b>${esc(c.name)}</b><span>${plural(all.length,'part')}</span><div class="badges">${over?`<span class="tag over">${over} overdue</span>`:''}${due?`<span class="tag due">${due} due</span>`:''}</div></a>`; }).join('')}
     <button class="cat" style="--c:var(--line);border-style:dashed" data-act="newcat"><b>+ New section</b><span>Add a group of equipment</span></button></div>`;
   h += `<p class="fine" style="margin-top:12px"><a href="#sections">Edit, reorder or remove sections</a></p>`;
@@ -289,20 +310,20 @@ function vEquip(){
 }
 function searchItems(q){
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const hay = it => [it.name, it.ref, it.partNo, it.supplier, it.notes, (LOC(itemLoc(it))||{}).name, (CAT(itemCat(it))||{}).name, pathText(it,true), ...(it.tasks||[]).map(t=>t.what)].join(' ').toLowerCase();
+  const hay = it => [it.name, it.ref, it.partNo, it.supplier, it.notes, locNames(it), (CAT(itemCat(it))||{}).name, pathText(it,true), ...(it.tasks||[]).map(t=>t.what), ...variantsOf(it).map(v=>[v.name, v.partNo, v.store, v.notes].join(' '))].join(' ').toLowerCase();
   return live(S.items).filter(it=>{ const s=hay(it); return words.every(w=>s.includes(w)); }).sort((a,b)=>{ const an=a.name.toLowerCase().includes(words[0])?0:1, bn=b.name.toLowerCase().includes(words[0])?0:1; return an-bn || collator.compare(a.name,b.name); });
 }
 function itemRow(it){
   const w = itemWorst(it), nk = kidsOf(it).length;
   return `<li><a class="li" href="#item/${it.id}">${thumbHTML(it)}<span class="main"><span class="name">${it.ref?`<span class="ref">${esc(it.ref)}</span>`:''}${esc(it.name)}</span>
   <span class="sub">${esc(pathText(it,true) || (CAT(itemCat(it))||{}).name || '')}</span>
-  <span class="badges">${locTag(itemLoc(it))}${nk?`<span class="tag">${plural(nk,'sub-part')}</span>`:''}${w==='over'?'<span class="tag over">Overdue</span>':w==='due'?'<span class="tag due">Due</span>':''}</span></span>${ICON.chev}</a></li>`;
+  <span class="badges">${locTag(itemLocs(it))}${nk?`<span class="tag">${plural(nk,'sub-part')}</span>`:''}${w==='over'?'<span class="tag over">Overdue</span>':w==='due'?'<span class="tag due">Due</span>':''}</span></span>${ICON.chev}</a></li>`;
 }
 function treeHTML(list, depth){
   return `<ul class="tree">${list.map(it=>{ const k=kidsOf(it).filter(x=>locMatch(x, ui.loc)||true), open=ui.open.has(it.id), w=itemWorst(it);
     return `<li><div class="node"><button class="tog ${k.length?'':'leaf'} ${open?'open':''}" data-act="toggle" data-id="${it.id}" aria-label="${open?'Hide':'Show'} sub-parts">${ICON.chev}</button>
       <a class="li" href="#item/${it.id}">${thumbHTML(it)}<span class="main"><span class="name">${it.ref?`<span class="ref">${esc(it.ref)}</span>`:''}${esc(it.name)}</span>
-      <span class="badges">${depth===0?locTag(it.loc):''}${k.length?`<span class="tag">${plural(k.length,'sub-part')}</span>`:''}${(it.tasks||[]).length?`<span class="tag">${plural(it.tasks.length,'check')}</span>`:''}${w==='over'?'<span class="tag over">Overdue</span>':w==='due'?'<span class="tag due">Due</span>':''}${it.stock&&it.stock.qty!=null?`<span class="tag ${it.stock.min!=null&&it.stock.qty<=it.stock.min?'over':''}">Stock ${esc(it.stock.qty)}</span>`:''}</span></span></a></div>
+      <span class="badges">${depth===0||ownLocs(it).length?locTag(ownLocs(it)):''}${k.length?`<span class="tag">${plural(k.length,'sub-part')}</span>`:''}${(it.tasks||[]).length?`<span class="tag">${plural(it.tasks.length,'check')}</span>`:''}${w==='over'?'<span class="tag over">Overdue</span>':w==='due'?'<span class="tag due">Due</span>':''}${stockTotal(it)!=null?`<span class="tag ${isLow(it)?'over':''}">Stock ${esc(stockTotal(it))}${variantsOf(it).length?` · ${plural(variantsOf(it).length,'variant')}`:''}</span>`:''}</span></span></a></div>
       ${open && k.length ? treeHTML(k, depth+1) : ''}</li>`; }).join('')}</ul>`;
 }
 function vCat(id){
@@ -331,21 +352,28 @@ function vItem(id){
   h += `<dl class="kv">`;
   const row = (k,v) => v ? `<dt>${k}</dt><dd>${v}</dd>` : '';
   h += row('Section', c?`<a href="#cat/${c.id}">${esc(c.name)}</a>`:'');
-  h += row('Place', esc((LOC(itemLoc(it))||{}).name||''));
+  h += row(itemLocs(it).length>1?'Places':'Place', esc(locNames(it)) + (!ownLocs(it).length && itemLocs(it).length ? ' <span class="muted">(from the part above)</span>' : ''));
   h += row('List no.', esc(it.ref||''));
   h += row('Spare type', it.cls ? esc(it.cls)+' – '+esc({A:'online redundant',B:'exchange spare',C:'consumable'}[it.cls]||'') : '');
   h += row('Part no.', esc(it.partNo||''));
   h += row('Supplier', esc(it.supplier||''));
-  if(it.stock && it.stock.qty!=null) h += row('In stock', `<span class="${it.stock.min!=null&&it.stock.qty<=it.stock.min?'low':''}">${esc(it.stock.qty)} ${esc(it.stock.unit||'')}</span>${it.stock.min!=null?` (order at ${esc(it.stock.min)})`:''}${it.stock.store?' · '+esc(it.stock.store):''}`);
+  if(!variantsOf(it).length && it.stock && it.stock.qty!=null) h += row('In stock', `<span class="${it.stock.min!=null&&it.stock.qty<=it.stock.min?'low':''}">${esc(it.stock.qty)} ${esc(it.stock.unit||'')}</span>${it.stock.min!=null?` (order at ${esc(it.stock.min)})`:''}${it.stock.store?' · '+esc(it.stock.store):''}`);
   h += `</dl>${it.notes?`<p style="white-space:pre-wrap;margin:10px 0 0">${esc(it.notes)}</p>`:''}
     <div class="row" style="margin-top:12px"><button class="btn small ghost" data-act="edititem" data-id="${it.id}">${ICON.edit}Edit</button><button class="btn small ghost" data-act="itemmenu" data-id="${it.id}">${ICON.more}More</button></div></div>`;
+  const VS = variantsOf(it);
+  if(VS.length){
+    const tot = stockTotal(it);
+    h += `<div class="sec"><h2>Variants in stock</h2><span class="count">${tot!=null?'Total '+esc(tot):''}</span></div><div class="card"><ul class="list">${VS.map(v=>variantRow(it, v)).join('')}</ul></div>`;
+  }
+  h += `<div class="row" style="margin-top:8px"><button class="btn small ghost" data-act="editvariant" data-item="${it.id}">${ICON.plus}Add variant</button>${!VS.length?'<span class="fine" style="margin:0">Different models of this part, e.g. bent or round hook</span>':''}</div>`;
   if(faults.length) h += `<div class="sec"><h2>Open faults</h2></div><div class="card"><ul class="list">${faults.map(faultRow).join('')}</ul></div>`;
   // tasks
-  const T = (it.tasks||[]).map(t=>({it, t, ...taskState(it,t)}));
-  h += `<div class="sec"><h2>Maintenance</h2><span class="count">${T.length}</span></div>`;
+  const T = tasksOf(it);
+  h += `<div class="sec"><h2>Maintenance</h2><span class="count">${(it.tasks||[]).length}</span></div>`;
+  if(itemLocs(it).length>1 && T.length) h += `<p class="fine" style="margin-top:0">Used in ${esc(locNames(it))}: each place has its own tick and due date.</p>`;
   h += T.length ? `<div class="card"><ul class="list">${T.map(x=>`<li><div class="task">
-      <button class="check ${x.st==='ok'?'done':''}" data-act="quickdone" data-item="${it.id}" data-task="${x.t.id}" aria-label="Mark done">${ICON.check}</button>
-      <button style="all:unset;flex:1;min-width:0;cursor:pointer" data-act="log" data-item="${it.id}" data-task="${x.t.id}"><div class="what">${esc(x.t.what)}</div>
+      <button class="check ${x.st==='ok'?'done':''}" data-act="quickdone" data-item="${it.id}" data-task="${x.t.id}" data-loc="${x.loc||''}" aria-label="Mark done">${ICON.check}</button>
+      <button style="all:unset;flex:1;min-width:0;cursor:pointer" data-act="log" data-item="${it.id}" data-task="${x.t.id}" data-loc="${x.loc||''}">${x.loc?`<div class="loc">${esc((LOC(x.loc)||{}).name||'')}</div>`:''}<div class="what">${esc(x.t.what)}</div>
       <div class="meta">${esc(everyText(x.t))}${x.t.who?' · '+esc(x.t.who):''}${x.last?` · last ${esc(fmtWhen(x.last.at))}`:''}</div>${x.t.how?`<div class="meta" style="white-space:pre-wrap">${esc(x.t.how)}</div>`:''}<div class="badges">${stTag(x)}</div></button>
       <button class="iconbtn" data-act="edittask" data-item="${it.id}" data-task="${x.t.id}" aria-label="Edit check">${ICON.edit}</button></div></li>`).join('')}</ul></div>`
     : `<div class="card empty">No checks yet. Add what needs to be checked or serviced, and how often.</div>`;
@@ -356,7 +384,7 @@ function vItem(id){
   h += `<div class="row" style="margin-top:8px"><button class="btn small ${kids.length?'ghost':''}" data-act="newitem" data-parent="${it.id}">${ICON.plus}Add sub-part</button></div>`;
   // history
   h += `<div class="sec"><h2>History</h2><span class="count">${logs.length}</span></div>`;
-  h += logs.length ? `<div class="card" style="padding:6px 0">${logs.slice(0,25).map(histRow).join('')}${logs.length>25?`<p class="fine pad"><a href="#history/${it.id}">See all ${logs.length}</a></p>`:''}</div>` : `<div class="card empty">Nothing logged yet.</div>`;
+  h += logs.length ? `<div class="card" style="padding:6px 0">${logs.slice(0,25).map(l=>histRow(l,false)).join('')}${logs.length>25?`<p class="fine pad"><a href="#history/${it.id}">See all ${logs.length}</a></p>`:''}</div>` : `<div class="card empty">Nothing logged yet.</div>`;
   return {title:it.name, eyebrow:(c?c.name:'Part')+(it.ref?' · '+it.ref:''), html:h, back: it.parentId ? 'item/'+it.parentId : 'cat/'+itemCat(it), tab:'equip'};
 }
 function vHistory(id){
@@ -369,7 +397,7 @@ function histRow(l, showItem=true){
   const tasks = (l.taskIds||[]).map(tid=>((it&&it.tasks)||[]).find(t=>t.id===tid)).filter(Boolean).map(t=>t.what);
   const kind = l.kind==='fault' ? `Fault${l.status==='closed'?' (fixed)':''}` : l.kind==='stock' ? 'Stock' : l.kind==='note' ? 'Note' : (R.label||'Checked');
   return `<div class="hist ${l.kind==='fault'&&l.status!=='closed'?'r-bad':R.cls||''}" ${l.kind==='fault'?`data-act="openfault" data-id="${l.id}" role="button" style="cursor:pointer"`:''}>
-    <div class="when">${esc(fmtWhen(l.at))}${l.by?' · '+esc(l.by):''}</div>
+    <div class="when">${esc(fmtWhen(l.at))}${l.by?' · '+esc(l.by):''}${whereText(l)?' · '+esc(whereText(l)):''}</div>
     <div><b>${esc(kind)}</b>${showItem&&it?` · <a href="#item/${it.id}">${esc(it.name)}</a>`:''}${tasks.length?` · ${esc(tasks.join(', '))}`:''}</div>
     ${l.note?`<div style="white-space:pre-wrap">${esc(l.note)}</div>`:''}${l.action?`<div style="white-space:pre-wrap"><span class="muted">Fixed:</span> ${esc(l.action)}</div>`:''}
     ${ph.length?`<div class="gallery">${ph.map(p=>`<button data-act="viewphoto" data-id="${p.id}"><img src="${thumbURL(p)}" alt="" style="width:64px;height:64px"></button>`).join('')}</div>`:''}</div>`;
@@ -378,8 +406,8 @@ function histRow(l, showItem=true){
 /* ---- Rounds (checklists) ---- */
 function vRounds(arg){
   const b = BUCKETS.find(x=>x.id===arg) ? arg : 'daily';
-  const all = dueList().all.filter(x=>bucketOf(x.t)===b && locMatch(x.it, ui.roundsLoc));
-  const counts = {}; dueList().all.filter(x=>locMatch(x.it, ui.roundsLoc)).forEach(x=>{ const k=bucketOf(x.t); counts[k]=(counts[k]||0)+1; });
+  const all = dueList().all.filter(x=>bucketOf(x.t)===b && taskMatch(x, ui.roundsLoc));
+  const counts = {}; dueList().all.filter(x=>taskMatch(x, ui.roundsLoc)).forEach(x=>{ const k=bucketOf(x.t); counts[k]=(counts[k]||0)+1; });
   let h = `<div class="chips">${BUCKETS.map(x=>`<a class="chip ${x.id===b?'on':''}" href="#rounds/${x.id}">${x.label}<span class="n">${counts[x.id]||0}</span></a>`).join('')}</div>`;
   h += locChips(ui.roundsLoc, 'setrloc');
   const done = all.filter(x=>x.st==='ok').length;
@@ -400,17 +428,25 @@ function vRounds(arg){
 
 /* ---- Stock ---- */
 function vStock(){
-  const stockItems = live(S.items).filter(it=>it.stock && (it.stock.qty!=null || it.stock.track));
-  const stores = [...new Set(stockItems.map(it=>it.stock.store).filter(Boolean))].sort();
-  const list = stockItems.filter(it=>ui.stockStore==='all' || (ui.stockStore==='low' ? (it.stock.min!=null && (it.stock.qty||0)<=it.stock.min) : it.stock.store===ui.stockStore)).sort((a,b)=>collator.compare(a.name,b.name));
-  const low = stockItems.filter(it=>it.stock.min!=null && (it.stock.qty||0)<=it.stock.min);
-  let h = `<div class="chips"><button class="chip ${ui.stockStore==='all'?'on':''}" data-act="setstore" data-v="all">All<span class="n">${stockItems.length}</span></button><button class="chip ${ui.stockStore==='low'?'on':''}" data-act="setstore" data-v="low">To order<span class="n">${low.length}</span></button>${stores.map(s=>`<button class="chip ${ui.stockStore===s?'on':''}" data-act="setstore" data-v="${esc(s)}">${esc(s)}</button>`).join('')}</div>`;
-  h += `<div class="row" style="margin-bottom:8px"><button class="btn small ${ui.inStocktake?'hivis':'ghost'}" data-act="stocktake">${ui.inStocktake?'Done counting':'Stocktake mode'}</button><button class="btn small ghost" data-act="newstock">${ICON.plus}Add spare</button>${low.length?`<button class="btn small ghost" data-act="orderlist">${ICON.share}Send order list</button>`:''}</div>`;
+  const stockItems = live(S.items).filter(hasStock);
+  const stores = [...new Set(stockItems.flatMap(storesOf))].sort();
+  const lowList = stockItems.filter(isLow);
+  const f = ui.stockStore;
+  const list = stockItems.filter(it=>f==='all' || (f==='low' ? isLow(it) : storesOf(it).includes(f))).sort((a,b)=>collator.compare(a.name,b.name));
+  let h = `<div class="chips"><button class="chip ${f==='all'?'on':''}" data-act="setstore" data-v="all">All<span class="n">${stockItems.length}</span></button><button class="chip ${f==='low'?'on':''}" data-act="setstore" data-v="low">To order<span class="n">${lowList.length}</span></button>${stores.map(x=>`<button class="chip ${f===x?'on':''}" data-act="setstore" data-v="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
+  h += `<div class="row" style="margin-bottom:8px"><button class="btn small ${ui.inStocktake?'hivis':'ghost'}" data-act="stocktake">${ui.inStocktake?'Done counting':'Stocktake mode'}</button><button class="btn small ghost" data-act="newstock">${ICON.plus}Add spare</button>${lowList.length?`<button class="btn small ghost" data-act="orderlist">${ICON.share}Send order list</button>`:''}</div>`;
   if(ui.inStocktake) h += `<div class="banner warn"><span class="grow">Stocktake: type the count you see on the shelf. Each change is logged with the date and your name.</span></div>`;
-  h += list.length ? `<div class="card"><ul class="list">${list.map(it=>{ const s=it.stock, isLow=s.min!=null&&(s.qty||0)<=s.min;
-    return `<li><div class="li">${thumbHTML(it)}<a class="main" href="#item/${it.id}" style="text-decoration:none;color:inherit"><span class="name">${esc(it.name)}</span><span class="sub">${it.ref?`<span class="ref">${esc(it.ref)}</span>`:''}${esc(pathText(it,true)||(itemCat(it)==='sp'?'':(CAT(itemCat(it))||{}).name)||'')}${s.store?' · '+esc(s.store):''}${s.bin?' · '+esc(s.bin):''}${s.unit&&s.unit!=='each'?' · '+esc(s.unit):''}</span>${isLow?'<span class="badges"><span class="tag over">Order more</span></span>':''}</a>
-      <div class="qty"><button data-act="qty" data-id="${it.id}" data-d="-1" aria-label="One less">−</button><input class="input ${isLow?'low':''}" inputmode="numeric" data-qty="${it.id}" value="${s.qty==null?'':esc(s.qty)}" aria-label="Count"><button data-act="qty" data-id="${it.id}" data-d="1" aria-label="One more">+</button></div></div></li>`; }).join('')}</ul></div>`
-    : `<div class="card empty"><b>No spares tracked yet</b>Open any part, tap Edit and fill in “In stock”, or add a spare here.</div>`;
+  const sub = (it, st) => `${it.ref?`<span class="ref">${esc(it.ref)}</span>`:''}${esc(pathText(it,true)||(itemCat(it)==='sp'?'':(CAT(itemCat(it))||{}).name)||'')}${st&&st.store?' · '+esc(st.store):''}${st&&st.bin?' · '+esc(st.bin):''}${st&&st.unit&&st.unit!=='each'?' · '+esc(st.unit):''}`;
+  h += list.length ? `<div class="card"><ul class="list">${list.map(it=>{
+    const VS = variantsOf(it);
+    if(VS.length){
+      const show = VS.filter(v=>f==='all' || (f==='low' ? (lowOne(v) || isLow(it)) : v.store===f));
+      return `<li><a class="li" href="#item/${it.id}">${thumbHTML(it)}<span class="main"><span class="name">${esc(it.name)}</span><span class="sub">${sub(it,null)}</span><span class="badges"><span class="tag">${plural(VS.length,'variant')} · total ${esc(stockTotal(it)??'—')}</span>${isLow(it)?'<span class="tag over">Order more</span>':''}</span></span>${ICON.chev}</a>
+        <ul class="list" style="border-top:1px solid var(--line);margin-left:22px;border-left:2px solid var(--line)">${show.map(v=>variantRow(it, v)).join('')}</ul></li>`;
+    }
+    const st=it.stock, low=lowOne(st);
+    return `<li><div class="li">${thumbHTML(it)}<a class="main" href="#item/${it.id}" style="text-decoration:none;color:inherit"><span class="name">${esc(it.name)}</span><span class="sub">${sub(it,st)}</span>${low?'<span class="badges"><span class="tag over">Order more</span></span>':''}</a>${qtyHTML(it, st, null)}</div></li>`; }).join('')}</ul></div>`
+    : `<div class="card empty"><b>No spares tracked yet</b>Open any part, tap Edit and fill in “In stock”, or add variants. Or add a spare here.</div>`;
   return {title:'Stock', eyebrow:'Spares & stores', html:h, tab:'stock'};
 }
 
@@ -418,8 +454,8 @@ function vStock(){
 function faultRow(f){
   const it = S.items.get(f.itemId), ph = photosOfLog(f.id)[0];
   return `<li><button class="li" data-act="openfault" data-id="${f.id}">${ph?`<img class="thumb" src="${thumbURL(ph)}" alt="">`:`<span class="thumb" style="color:var(--bad)">${ICON.warn}</span>`}<span class="main">
-    <span class="name">${esc(f.note||'Fault')}</span><span class="sub">${esc(it?pathText(it):'No part')} · ${esc(fmtWhen(f.at))}</span>
-    <span class="badges">${f.status==='closed'?'<span class="tag ok">Fixed</span>':f.urgency==='now'?'<span class="tag over">Urgent</span>':f.urgency==='week'?'<span class="tag due">This week</span>':'<span class="tag">When possible</span>'}${f.status==='waiting'?'<span class="tag new">Waiting for part</span>':''}${locTag(it?itemLoc(it):'')}</span></span>${ICON.chev}</button></li>`;
+    <span class="name">${esc(f.note||'Fault')}</span><span class="sub">${esc(it?pathText(it):'No part')}${whereText(f)?' · '+esc(whereText(f)):''} · ${esc(fmtWhen(f.at))}</span>
+    <span class="badges">${f.status==='closed'?'<span class="tag ok">Fixed</span>':f.urgency==='now'?'<span class="tag over">Urgent</span>':f.urgency==='week'?'<span class="tag due">This week</span>':'<span class="tag">When possible</span>'}${f.status==='waiting'?'<span class="tag new">Waiting for part</span>':''}${locTag(it?itemLocs(it):'')}</span></span>${ICON.chev}</button></li>`;
 }
 function vFaults(){
   const all = live(S.logs).filter(l=>l.kind==='fault');
@@ -471,9 +507,9 @@ function vSections(){
 }
 function vPlaces(){
   const L = locs();
-  const storeNames = [...new Set(live(S.items).map(it=>it.stock&&it.stock.store).filter(Boolean))];
+  const storeNames = [...new Set(live(S.items).flatMap(storesOf))];
   let h = `<p class="fine">Places are where equipment is (Parlour 1, Parlour 2, Dairy…). Use them to filter the lists and rounds.</p>`;
-  h += `<div class="card"><ul class="list">${L.map((l,i)=>`<li><div class="li"><span class="thumb">${ICON.pin}</span><button style="all:unset;flex:1;min-width:0;cursor:pointer" data-act="editloc" data-id="${l.id}"><span class="name">${esc(l.name)}</span><span class="sub">Short name: ${esc(l.short||'')} · ${plural(live(S.items).filter(it=>it.loc===l.id).length,'part')}</span></button>
+  h += `<div class="card"><ul class="list">${L.map((l,i)=>`<li><div class="li"><span class="thumb">${ICON.pin}</span><button style="all:unset;flex:1;min-width:0;cursor:pointer" data-act="editloc" data-id="${l.id}"><span class="name">${esc(l.name)}</span><span class="sub">Short name: ${esc(l.short||'')}${l.points&&l.points.count?` · ${l.points.rows.length} × ${l.points.count} points`:''} · ${plural(live(S.items).filter(it=>ownLocs(it).includes(l.id)).length,'part')}</span></button>
     <button class="iconbtn" data-act="locmove" data-id="${l.id}" data-d="-1" ${i===0?'disabled':''} aria-label="Move up">${ICON.up}</button><button class="iconbtn" data-act="locmove" data-id="${l.id}" data-d="1" ${i===L.length-1?'disabled':''} aria-label="Move down">${ICON.down}</button></div></li>`).join('')}</ul></div>
     <div class="row" style="margin-top:10px"><button class="btn" data-act="editloc">${ICON.plus}New place</button></div>
     <div class="sec"><h2>Stores in use</h2></div><p class="fine">${storeNames.length?storeNames.map(esc).join(' · '):'None yet.'} Stores are typed on each spare (Edit → In stock).</p>`;
@@ -487,6 +523,71 @@ function vHelp(){
   h += `<div class="sec"><h2>Search your own notes</h2></div><p class="fine">Equipment search also looks through every check's instructions and every part's notes.</p><a class="btn ghost" href="#equip">${ICON.search}Search equipment</a>`;
   return {title:'Dairymaster help', eyebrow:'Help', html:h, back:'more', tab:'more'};
 }
+
+function qtyHTML(it, s, vid){ const low=lowOne(s);
+  return `<div class="qty"><button data-act="qty" data-id="${it.id}" ${vid?`data-var="${vid}"`:''} data-d="-1" aria-label="One less">−</button><input class="input ${low?'low':''}" inputmode="numeric" data-qty="${it.id}" ${vid?`data-var="${vid}"`:''} value="${s.qty==null?'':esc(s.qty)}" aria-label="Count"><button data-act="qty" data-id="${it.id}" ${vid?`data-var="${vid}"`:''} data-d="1" aria-label="One more">+</button></div>`; }
+function variantRow(it, v){
+  const ph = photosOfVariant(v.id)[0];
+  return `<li><div class="li"><button style="all:unset;cursor:pointer;display:flex;gap:12px;align-items:center;flex:1;min-width:0" data-act="editvariant" data-item="${it.id}" data-var="${v.id}">
+    ${ph?`<img class="thumb" src="${thumbURL(ph)}" alt="">`:`<span class="thumb">${ICON.part}</span>`}<span class="main"><span class="name">${esc(v.name)}</span>
+    <span class="sub">${[v.partNo, v.store, v.bin, v.unit&&v.unit!=='each'?v.unit:''].filter(Boolean).map(esc).join(' · ')||'Tap to add details'}</span>
+    ${lowOne(v)?'<span class="badges"><span class="tag over">Order more</span></span>':''}</span></button>${qtyHTML(it, v, v.id)}</div></li>`;
+}
+function sheetVariant(itemId, vid, keep){
+  const it = ITEM(itemId), v = keep ? keep.v : vid ? variantsOf(it).find(x=>x.id===vid) : {id:uid(), name:'', partNo:'', qty:null, min:null, unit:(it.stock&&it.stock.unit)||'each', store:(it.stock&&it.stock.store)||'', bin:'', notes:''};
+  const first = !variantsOf(it).length && it.stock && it.stock.qty!=null;
+  const ph = photosOfVariant(v.id);
+  const body = `<p class="fine">${esc(pathText(it))}</p>
+    <label class="f"><span>Variant name</span><input id="v_name" class="input" value="${esc(v.name)}" placeholder="e.g. Bent hook, Round hook, Old model"></label>
+    <label class="f"><span>Part no. / model</span><input id="v_pn" class="input" value="${esc(v.partNo||'')}"></label>
+    <div class="three"><label class="f"><span>Count</span><input id="v_qty" class="input" inputmode="decimal" value="${v.qty==null?'':esc(v.qty)}"></label><label class="f"><span>Order at</span><input id="v_min" class="input" inputmode="decimal" value="${v.min==null?'':esc(v.min)}"></label><label class="f"><span>Unit</span><input id="v_unit" class="input" value="${esc(v.unit||'')}" list="unitList2"></label></div>
+    <datalist id="unitList2"><option value="each"><option value="m"><option value="l"><option value="set"><option value="box"><option value="roll"></datalist>
+    <div class="two"><label class="f"><span>Store</span><input id="v_store" class="input" value="${esc(v.store||'')}" list="storeList2"></label><label class="f"><span>Shelf / bin</span><input id="v_bin" class="input" value="${esc(v.bin||'')}"></label></div>
+    <datalist id="storeList2">${[...new Set(live(S.items).flatMap(storesOf).concat(locs().map(l=>l.name)))].map(x=>`<option value="${esc(x)}">`).join('')}</datalist>
+    <label class="f"><span>How to tell it apart / notes</span><textarea id="v_notes" class="input" placeholder="Shape, size, which units it fits">${esc(v.notes||'')}</textarea></label>
+    <div class="gallery" style="margin-top:10px">${ph.map(p=>`<button data-act="viewphoto" data-id="${p.id}"><img src="${thumbURL(p)}" alt=""></button>`).join('')}<button class="addph" data-act="varphoto" data-cam="1">${ICON.cam}Photo</button><button class="addph" data-act="varphoto">${ICON.img}Gallery</button></div>
+    ${first?`<p class="fine">This part already has a count of ${esc(it.stock.qty)}. Once it has variants, stock is counted per variant: give each variant its own count.</p>`:''}
+    ${vid||(keep&&!keep.isNew)?`<button class="btn bad small" style="margin-top:16px" data-act="delvariant">${ICON.trash}Remove this variant</button>`:''}`;
+  openSheet(vid ? 'Edit variant' : 'Add variant', body, `<button class="btn ghost" data-act="closesheet">Cancel</button><button class="btn" data-act="savevariant">Save</button>`);
+  sheetState = keep || {kind:'variant', itemId, v, isNew:!vid, cleanup:()=>{ if(!sheetState || !sheetState.saved){ if(!vid) photosOfVariant(v.id).forEach(p=>deletePhoto(p.id,true)); } }};
+}
+function readVariantForm(){ const st=sheetState, v=st.v, num = x => x==='' ? null : (isNaN(+x.replace(',','.')) ? null : +x.replace(',','.'));
+  Object.assign(v, {name:val('v_name'), partNo:val('v_pn'), qty:num(val('v_qty')), min:num(val('v_min')), unit:val('v_unit'), store:val('v_store'), bin:val('v_bin'), notes:($('#v_notes')||{value:''}).value.trim()}); }
+async function saveVariantSheet(){
+  readVariantForm(); const st=sheetState, it=ITEM(st.itemId), v=st.v;
+  if(!v.name){ toast('Give the variant a name, e.g. Bent hook.'); return; }
+  it.variants = it.variants || [];
+  const i = it.variants.findIndex(x=>x.id===v.id), old = i>=0 ? it.variants[i].qty : undefined;
+  if(i>=0) it.variants[i] = Object.assign({}, v); else it.variants.push(Object.assign({}, v));
+  st.saved = true; await saveItem(it);
+  if(v.qty!=null && old!==v.qty) await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by:S.settings.name||'', note:`${v.name}: count ${old==null?'set':'changed from '+old} to ${v.qty}`});
+  closeSheet(); render(); toast(st.isNew ? 'Variant added' : 'Variant saved');
+}
+
+/* ---- where exactly: place, milking points (e.g. Left 7 and 8), free text ---- */
+function pointsOf(loc){ const l=LOC(loc); const pc=l && l.points; if(!pc || !pc.count || !(pc.rows||[]).length) return null; return pc; }
+const ptId = (pc, r, n) => pc.rows.length>1 ? `${pc.rows[r].trim().charAt(0).toUpperCase()}${n}` : String(n);
+function ptLabel(loc, ids){ const pc=pointsOf(loc); if(!ids || !ids.length) return '';
+  if(!pc || pc.rows.length<2) return (pc?'Point ':'')+ids.join(', ');
+  return pc.rows.map((row,r)=>{ const ns=ids.filter(id=>id.charAt(0)===row.trim().charAt(0).toUpperCase()).map(id=>id.slice(1)); return ns.length ? `${row} ${ns.join(', ')}` : ''; }).filter(Boolean).join('; '); }
+function whereText(o){ const bits=[]; if(o.loc && LOC(o.loc)) bits.push(LOC(o.loc).short||LOC(o.loc).name); const pl=ptLabel(o.loc, o.points); if(pl) bits.push(pl); if(o.pos) bits.push(o.pos); return bits.join(' · '); }
+function whereHTML(o, it){
+  const opts = it && itemLocs(it).length ? itemLocs(it) : locs().map(l=>l.id);
+  const pc = o.loc ? pointsOf(o.loc) : null, sel = new Set(o.points||[]);
+  let h = `<div class="sec"><h2>Where</h2></div>`;
+  if(opts.length>1 || !o.loc) h += `<div class="seg">${opts.map(id=>`<button class="${o.loc===id?'on':''}" data-act="wloc" data-v="${id}">${esc((LOC(id)||{}).name||'')}</button>`).join('')}</div>`;
+  else h += `<p class="fine" style="margin:0">${esc((LOC(o.loc)||{}).name||'')}</p>`;
+  if(pc){
+    h += `<p class="fine">Which milking points? Tap all that apply.${sel.size?` <b>${esc(ptLabel(o.loc,[...sel]))}</b>`:''}</p>`;
+    pc.rows.forEach((row,r)=>{ h += `<div class="ptrow"><span class="ptname">${esc(row)}</span><div class="pts">${Array.from({length:pc.count},(_,i)=>{ const id=ptId(pc,r,i+1); return `<button class="${sel.has(id)?'on':''}" data-act="wpt" data-v="${id}" aria-label="${esc(row)} ${i+1}">${i+1}</button>`; }).join('')}</div></div>`; });
+    if(sel.size) h += `<button class="btn small ghost" data-act="wclear" style="margin-top:4px">Clear points</button>`;
+  }
+  h += `<label class="f"><span>Exact spot (optional)</span><input id="w_pos" class="input" value="${esc(o.pos||'')}" placeholder="e.g. first two units, above the receiver"></label>`;
+  return h;
+}
+function whereTarget(){ return sheetState && (sheetState.draft || sheetState.f); }
+function whereSync(){ const o=whereTarget(); if(!o) return; if(sheetState.draft) syncLogDraft(); else { o.note = val('fl_note'); const a=$('#fl_action'); if(a) o.action=a.value; } const w=$('#w_pos'); if(w) o.pos=w.value.trim(); }
+function whereRedraw(){ if(sheetState.draft) drawLog(); else drawFault(); }
 
 /* ================= sheets ================= */
 let sheetState = null;
@@ -507,13 +608,17 @@ function sheetItem(id, preset={}){
   let body = `<label class="f"><span>Name</span><input id="f_name" class="input" value="${esc(d.name)}" placeholder="e.g. Vacuum pump belts" autocomplete="off"></label>`;
   if(parent) body += `<p class="fine">Sub-part of <b>${esc(pathText(parent))}</b></p>`;
   else body += `<label class="f"><span>Section</span><select id="f_cat" class="input">${cats().map(c=>opt(c.id,c.name,d.catId)).join('')}</select></label>`;
-  body += `<label class="f"><span>Place</span><select id="f_loc" class="input">${opt('', parent?'Same as the part above':'Not set', d.loc)}${locs().map(l=>opt(l.id,l.name,d.loc)).join('')}</select></label>`;
+  const cur = it ? ownLocs(it) : (parent ? [] : (ui.loc!=='all'?[ui.loc]:[]));
+  body += `<div class="f" style="margin-top:12px"><span style="display:block;font-weight:600;font-size:14px;margin-bottom:4px;color:var(--ink-2)">Place – tick every place it's used</span>
+    <div class="seg" id="f_locs">${locs().map(l=>`<button type="button" class="${cur.includes(l.id)?'on':''}" data-act="floc" data-v="${l.id}">${esc(l.name)}</button>`).join('')}</div>
+    <p class="fine" style="margin-top:4px">${parent?'Leave all off to use the same place as the part above.':'For example tick Parlour 1 and Parlour 2 for a part used in both.'}</p></div>`;
   body += `<div class="two"><label class="f"><span>List no.</span><input id="f_ref" class="input" value="${esc(d.ref||'')}" placeholder="e.g. 2.3"></label>
     <label class="f"><span>Spare type</span><select id="f_cls" class="input">${opt('','—',d.cls)}${opt('A','A – online redundant',d.cls)}${opt('B','B – exchange spare',d.cls)}${opt('C','C – consumable',d.cls)}</select></label></div>`;
   body += `<div class="two"><label class="f"><span>Part no. / model</span><input id="f_pn" class="input" value="${esc(d.partNo||'')}"></label><label class="f"><span>Supplier</span><input id="f_sup" class="input" value="${esc(d.supplier||'')}" list="supList"></label></div>`;
   body += `<datalist id="supList">${[...new Set(live(S.items).map(x=>x.supplier).filter(Boolean))].map(s=>`<option value="${esc(s)}">`).join('')}</datalist>`;
   body += `<label class="f"><span>Notes</span><textarea id="f_notes" class="input" placeholder="Size, settings, where it sits, who to call…">${esc(d.notes||'')}</textarea></label>`;
-  body += `<details class="more" ${st.qty!=null||st.track?'open':''}><summary>In stock (spares)</summary>
+  if(it && variantsOf(it).length) body += `<p class="fine" style="margin-top:14px">Stock is counted per variant (${esc(variantsOf(it).map(v=>v.name).join(', '))}). Change counts on the part page.</p>`;
+  else body += `<details class="more" ${st.qty!=null||st.track?'open':''}><summary>In stock (spares)</summary>
     <div class="three"><label class="f"><span>Count</span><input id="f_qty" class="input" inputmode="decimal" value="${st.qty==null?'':esc(st.qty)}"></label><label class="f"><span>Order at</span><input id="f_min" class="input" inputmode="decimal" value="${st.min==null?'':esc(st.min)}"></label><label class="f"><span>Unit</span><input id="f_unit" class="input" value="${esc(st.unit||'')}" placeholder="each, m, l" list="unitList"></label></div>
     <datalist id="unitList"><option value="each"><option value="m"><option value="l"><option value="set"><option value="box"><option value="roll"></datalist>
     <div class="two"><label class="f"><span>Store</span><input id="f_store" class="input" value="${esc(st.store||'')}" list="storeList"></label><label class="f"><span>Shelf / bin</span><input id="f_bin" class="input" value="${esc(st.bin||'')}"></label></div>
@@ -532,10 +637,11 @@ async function saveItemSheet(){
   it.name = name;
   if(!it.parentId) it.catId = val('f_cat') || it.catId;
   else it.catId = itemCat(ITEM(it.parentId));
-  it.loc = val('f_loc'); it.ref = val('f_ref'); it.cls = val('f_cls'); it.partNo = val('f_pn'); it.supplier = val('f_sup'); it.notes = $('#f_notes').value.trim();
+  it.locs = $$('#f_locs button.on').map(b=>b.dataset.v); it.loc = it.locs[0] || ''; it.ref = val('f_ref'); it.cls = val('f_cls'); it.partNo = val('f_pn'); it.supplier = val('f_sup'); it.notes = $('#f_notes').value.trim();
   const q = num(val('f_qty')), mn = num(val('f_min'));
   const st = {qty:q, min:mn, unit:val('f_unit'), store:val('f_store'), bin:val('f_bin')};
-  if(q!=null || mn!=null || st.store) { const old = it.stock && it.stock.qty; it.stock = st; if(s.id && old!==q && q!=null) await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by:S.settings.name||'', note:`Count ${old==null?'set':'changed from '+old} to ${q}`}); }
+  if(variantsOf(it).length) {}
+  else if(q!=null || mn!=null || st.store) { const old = it.stock && it.stock.qty; it.stock = st; if(s.id && old!==q && q!=null) await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by:S.settings.name||'', note:`Count ${old==null?'set':'changed from '+old} to ${q}`}); }
   else it.stock = null;
   if(!s.id){ const tw = val('f_task'); if(tw) it.tasks.push({id:uid(), what:tw, every:+val('f_every')||1, unit:val('f_unit2')||'month'}); }
   await saveItem(it);
@@ -566,20 +672,22 @@ async function saveTaskSheet(){
   await saveItem(it); closeSheet(); render();
 }
 
-function sheetLog(itemId, taskId){
+function sheetLog(itemId, taskId, rowLoc){
   const it = ITEM(itemId); if(!it) return;
   const tasks = it.tasks||[];
-  const draft = {id:uid(), itemId, taskIds: taskId ? [taskId] : tasks.map(t=>t.id), result:'ok', at:new Date(), takeStock:false};
+  const draft = {id:uid(), itemId, taskIds: taskId ? [taskId] : tasks.map(t=>t.id), result:'ok', at:new Date(), takeStock:false, loc: rowLoc || (itemLocs(it).length===1 ? itemLocs(it)[0] : ui.loc!=='all' && itemLocs(it).includes(ui.loc) ? ui.loc : ''), points:[], pos:''};
   sheetState = {kind:'log', draft, cleanup: ()=>{ if(!draft.saved) photosOfLog(draft.id).forEach(p=>deletePhoto(p.id, true)); }};
   drawLog();
 }
 function drawLog(){
   const {draft} = sheetState, it = ITEM(draft.itemId), tasks = it.tasks||[], ph = photosOfLog(draft.id);
-  const hasStock = it.stock && it.stock.qty!=null;
+  const VS = variantsOf(it), canTake = VS.length ? VS.some(v=>v.qty!=null) : (it.stock && it.stock.qty!=null);
   const body = `<p class="fine" style="margin-top:8px"><b>${esc(pathText(it))}</b></p>
     ${tasks.length?`<div class="sec" style="margin-top:8px"><h2>Checks done</h2></div><div class="card"><ul class="list">${tasks.map(t=>`<li><label class="li" style="min-height:48px"><input type="checkbox" data-tsel="${t.id}" ${draft.taskIds.includes(t.id)?'checked':''} style="width:22px;height:22px"><span class="main"><span class="name">${esc(t.what)}</span><span class="sub">${esc(everyText(t))}</span></span></label></li>`).join('')}</ul></div>`:''}
     <div class="sec"><h2>Result</h2></div><div class="seg">${Object.entries(RESULTS).map(([k,r])=>`<button class="${draft.result===k?'on '+r.cls:''}" data-act="lres" data-v="${k}">${esc(r.label)}</button>`).join('')}</div>
-    ${draft.result==='replaced'&&hasStock?`<label class="li" style="padding:10px 0;min-height:0"><input type="checkbox" id="l_stock" ${draft.takeStock?'checked':''} style="width:22px;height:22px"><span>Take one out of stock (${esc(it.stock.qty)} left)</span></label>`:''}
+    ${draft.result==='replaced'&&canTake&&!VS.length?`<label class="li" style="padding:10px 0;min-height:0"><input type="checkbox" id="l_stock" ${draft.takeStock?'checked':''} style="width:22px;height:22px"><span>Take one out of stock (${esc(it.stock.qty)} left)</span></label>`:''}
+    ${draft.result==='replaced'&&canTake&&VS.length?`<div class="sec"><h2>Which variant did you use?</h2></div><div class="seg">${VS.map(v=>`<button class="${draft.takeStock&&draft.takeVar===v.id?'on':''}" data-act="vtake" data-v="${v.id}">${esc(v.name)} (${esc(v.qty??'—')})</button>`).join('')}<button class="${!draft.takeStock?'on':''}" data-act="vtake" data-v="">Don't take from stock</button></div>`:''}
+    ${whereHTML(draft, it)}
     ${draft.result==='bad'?`<p class="fine">A fault will also be opened so it stays on the list until it's fixed.</p>`:''}
     <label class="f"><span>Notes</span><textarea id="l_note" class="input" placeholder="What you found, readings, parts used">${esc(draft.note||'')}</textarea></label>
     <div class="gallery" style="margin-top:10px">${ph.map(p=>`<button data-act="viewphoto" data-id="${p.id}"><img src="${thumbURL(p)}" alt=""></button>`).join('')}<button class="addph" data-act="logphoto" data-cam="1">${ICON.cam}Photo</button><button class="addph" data-act="logphoto">${ICON.img}Gallery</button></div>
@@ -587,31 +695,34 @@ function drawLog(){
   const keepNote = $('#l_note') ? $('#l_note').value : null; if(keepNote!=null) draft.note = keepNote;
   openSheet('Log check', body, `<button class="btn ghost" data-act="closesheet">Cancel</button><button class="btn" data-act="savelog">Save</button>`);
 }
-function syncLogDraft(){ const d=sheetState.draft; d.taskIds = $$('[data-tsel]').filter(x=>x.checked).map(x=>x.dataset.tsel); const n=$('#l_note'); if(n) d.note=n.value; const a=$('#l_at'); if(a && a.value) d.at=new Date(a.value); const s=$('#l_stock'); if(s) d.takeStock=s.checked; }
+function syncLogDraft(){ const d=sheetState.draft; d.taskIds = $$('[data-tsel]').filter(x=>x.checked).map(x=>x.dataset.tsel); const n=$('#l_note'); if(n) d.note=n.value; const a=$('#l_at'); if(a && a.value) d.at=new Date(a.value); const s=$('#l_stock'); if(s) d.takeStock=s.checked; const w=$('#w_pos'); if(w) d.pos=w.value.trim(); }
 async function saveLogSheet(){
   syncLogDraft(); const d = sheetState.draft, it = ITEM(d.itemId);
   if((it.tasks||[]).length && !d.taskIds.length && d.result!=='bad'){ toast('Tick at least one check.'); return; }
   const by = S.settings.name||'';
-  const log = {id:d.id, itemId:d.itemId, taskIds:d.taskIds, kind:'check', result:d.result, note:(d.note||'').trim(), at:new Date(d.at).toISOString(), by};
+  const log = {id:d.id, itemId:d.itemId, taskIds:d.taskIds, kind:'check', result:d.result, note:(d.note||'').trim(), at:new Date(d.at).toISOString(), by, loc:d.loc||'', points:d.points||[], pos:d.pos||''};
   d.saved = true;
   await saveLog(log);
-  if(d.result==='bad'){ await saveLog({id:uid(), itemId:d.itemId, kind:'fault', status:'open', urgency:'week', note:log.note || 'Found faulty during check', at:log.at, by, fromLog:log.id}); }
-  if(d.takeStock && it.stock && it.stock.qty!=null){ it.stock.qty = Math.max(0, it.stock.qty-1); await saveItem(it); await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by, note:`Used 1 (replaced). ${it.stock.qty} left`}); }
+  if(d.result==='bad'){ await saveLog({id:uid(), itemId:d.itemId, kind:'fault', status:'open', urgency:'week', note:log.note || 'Found faulty during check', at:log.at, by, fromLog:log.id, loc:log.loc, points:log.points, pos:log.pos}); }
+  const tk = d.takeStock ? (variantsOf(it).length ? stockOf(it, d.takeVar) : it.stock) : null;
+  if(tk && tk.qty!=null){ tk.qty = Math.max(0, tk.qty-1); await saveItem(it); await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by, note:`${tk.name?tk.name+': ':''}Used 1 (replaced). ${tk.qty} left`}); }
   closeSheet(); render(); toast('Check saved', [['Undo', ()=>undoLog(log.id)]]);
 }
-async function quickDone(itemId, taskId){
+async function quickDone(itemId, taskId, rowLoc){
   const it = ITEM(itemId), t = (it.tasks||[]).find(x=>x.id===taskId); if(!t) return;
-  const x = taskState(it, t);
+  const x = taskState(it, t, rowLoc||'');
   if(x.st==='ok' && x.last && sod(x.last.at).getTime()===sod(new Date()).getTime() && x.last.taskIds.length===1){ await undoLog(x.last.id, true); return; }
-  const log = {id:uid(), itemId, taskIds:[taskId], kind:'check', result:'ok', note:'', at:nowISO(), by:S.settings.name||''};
+  const here = rowLoc || (route().name==='rounds' ? ui.roundsLoc : ui.loc);
+  const log = {id:uid(), itemId, taskIds:[taskId], kind:'check', result:'ok', note:'', at:nowISO(), by:S.settings.name||'', loc: here!=='all' && itemLocs(it).length>1 && itemLocs(it).includes(here) ? here : ''};
   await saveLog(log); render();
   toast(`Done: ${t.what}`, [['Add note', ()=>{ sheetLogEdit(log.id); }], ['Undo', ()=>undoLog(log.id)]]);
 }
 async function undoLog(id, quiet){ const l=S.logs.get(id); if(!l) return; l.deleted=true; await saveLog(l); render(); if(!quiet) toast('Removed'); else toast('Tick removed'); }
-function sheetLogEdit(id){ const l=S.logs.get(id); if(!l) return; sheetState={kind:'log', draft:{id:l.id, itemId:l.itemId, taskIds:l.taskIds||[], result:l.result, note:l.note, at:new Date(l.at), saved:true, existing:true}}; drawLog(); }
+function sheetLogEdit(id){ const l=S.logs.get(id); if(!l) return; sheetState={kind:'log', draft:{id:l.id, itemId:l.itemId, taskIds:l.taskIds||[], result:l.result, note:l.note, at:new Date(l.at), saved:true, existing:true, loc:l.loc||'', points:l.points||[], pos:l.pos||''}}; drawLog(); }
 
 function sheetFault(itemId, faultId){
-  const f = faultId ? S.logs.get(faultId) : {id:uid(), itemId:itemId||null, kind:'fault', status:'open', urgency:'week', note:'', at:nowISO(), by:S.settings.name||''};
+  const it0 = itemId ? ITEM(itemId) : null;
+  const f = faultId ? S.logs.get(faultId) : {id:uid(), itemId:itemId||null, kind:'fault', status:'open', urgency:'week', note:'', at:nowISO(), by:S.settings.name||'', loc: it0 && itemLocs(it0).length===1 ? itemLocs(it0)[0] : (ui.loc!=='all'?ui.loc:''), points:[], pos:''};
   sheetState = {kind:'fault', f, isNew:!faultId, cleanup:()=>{ if(!sheetState||!sheetState.saved){ if(!faultId) photosOfLog(f.id).forEach(p=>deletePhoto(p.id,true)); } }};
   drawFault();
 }
@@ -621,6 +732,7 @@ function drawFault(){
   const body = `<div class="sec" style="margin-top:8px"><h2>Part</h2></div>
     <button class="li card" data-act="faultpick" style="border:1px solid var(--line)">${thumbHTML(it)}<span class="main"><span class="name">${esc(it?it.name:'Pick the part (optional)')}</span><span class="sub">${esc(it?pathText(it,true):'Leave empty if you don’t know')}</span></span>${ICON.chev}</button>
     <label class="f"><span>What's wrong</span><textarea id="fl_note" class="input" placeholder="What you saw or heard">${esc(f.note||'')}</textarea></label>
+    ${whereHTML(f, it)}
     <div class="sec"><h2>How urgent</h2></div><div class="seg">${[['now','Urgent – stops milking'],['week','This week'],['later','When possible']].map(([k,l])=>`<button class="${f.urgency===k?'on '+(k==='now'?'r-bad':k==='week'?'r-warn':''):''}" data-act="furg" data-v="${k}">${l}</button>`).join('')}</div>
     <div class="gallery" style="margin-top:12px">${ph.map(p=>`<button data-act="viewphoto" data-id="${p.id}"><img src="${thumbURL(p)}" alt=""></button>`).join('')}<button class="addph" data-act="faultphoto" data-cam="1">${ICON.cam}Photo</button><button class="addph" data-act="faultphoto">${ICON.img}Gallery</button></div>
     ${!isNew?`<div class="sec"><h2>Status</h2></div><div class="seg">${[['open','Open'],['waiting','Waiting for part'],['closed','Fixed']].map(([k,l])=>`<button class="${f.status===k?'on'+(k==='closed'?' r-ok':''):''}" data-act="fstat" data-v="${k}">${l}</button>`).join('')}</div>
@@ -630,7 +742,7 @@ function drawFault(){
   openSheet(isNew ? 'Report fault' : 'Fault', body, `<button class="btn ghost" data-act="closesheet">Cancel</button><button class="btn" data-act="savefault">Save</button>`);
 }
 async function saveFaultSheet(){
-  const s = sheetState, f = s.f; f.note = val('fl_note'); const a=$('#fl_action'); if(a) f.action = a.value.trim();
+  const s = sheetState, f = s.f; f.note = val('fl_note'); const a=$('#fl_action'); if(a) f.action = a.value.trim(); const w=$('#w_pos'); if(w) f.pos = w.value.trim();
   if(!f.note && !f.itemId){ toast('Say what is wrong, or pick the part.'); return; }
   if(f.status==='closed' && !f.closedAt){ f.closedAt = nowISO(); f.closedBy = S.settings.name||''; }
   if(f.status!=='closed'){ f.closedAt = null; }
@@ -648,7 +760,7 @@ function drawPick(){
   let list = q ? searchItems(q) : live(S.items).filter(it=>!it.parentId);
   list = list.filter(it=>!ex.has(it.id)).slice(0,80);
   $('#pres').innerHTML = (sheetState.opts.top ? `<div class="card" style="margin-bottom:8px"><ul class="list">${sheetState.opts.top}</ul></div>` : '') +
-    (list.length ? `<div class="card"><ul class="list">${list.map(it=>`<li><button class="li" data-act="pickone" data-id="${it.id}">${thumbHTML(it)}<span class="main"><span class="name">${it.ref?`<span class="ref">${esc(it.ref)}</span>`:''}${esc(it.name)}</span><span class="sub">${esc(pathText(it,true)||(CAT(itemCat(it))||{}).name||'')}${itemLoc(it)?' · '+esc((LOC(itemLoc(it))||{}).short||''):''}</span></span></button></li>`).join('')}</ul></div>` : `<div class="card empty">Nothing found.</div>`);
+    (list.length ? `<div class="card"><ul class="list">${list.map(it=>`<li><button class="li" data-act="pickone" data-id="${it.id}">${thumbHTML(it)}<span class="main"><span class="name">${it.ref?`<span class="ref">${esc(it.ref)}</span>`:''}${esc(it.name)}</span><span class="sub">${esc(pathText(it,true)||(CAT(itemCat(it))||{}).name||'')}${locShort(it)?' · '+esc(locShort(it)):''}</span></span></button></li>`).join('')}</ul></div>` : `<div class="card empty">Nothing found.</div>`);
 }
 
 function sheetCat(id){
@@ -667,6 +779,10 @@ function sheetLoc(id){
   const l = id ? LOC(id) : {name:'', short:''};
   openSheet(id ? 'Edit place' : 'New place', `<label class="f"><span>Name</span><input id="p_name" class="input" value="${esc(l.name)}" placeholder="e.g. Parlour 2"></label>
     <label class="f"><span>Short name (for tags)</span><input id="p_short" class="input" value="${esc(l.short||'')}" placeholder="e.g. P2" maxlength="12"></label>
+    <div class="sec"><h2>Milking points / clusters</h2></div>
+    <p class="fine" style="margin-top:0">Numbered points let you log exactly where you worked, e.g. Left 7 and 8. Leave the count empty for places without them.</p>
+    <div class="two"><label class="f"><span>Rows (comma between)</span><input id="p_rows" class="input" value="${esc(((l.points&&l.points.rows)||['Left','Right']).join(', '))}" placeholder="Left, Right"></label>
+    <label class="f"><span>Points per row</span><input id="p_count" class="input" type="number" min="0" max="80" value="${l.points&&l.points.count?esc(l.points.count):''}" placeholder="e.g. 16"></label></div>
     ${id?`<button class="btn bad small" style="margin-top:16px" data-act="delloc">${ICON.trash}Remove place</button><p class="fine">Parts in this place keep their details; their place becomes “not set”.</p>`:''}`,
     `<button class="btn ghost" data-act="closesheet">Cancel</button><button class="btn" data-act="saveloc">Save</button>`);
   sheetState = {kind:'loc', id};
@@ -733,7 +849,7 @@ async function shareText(text, title){
 }
 async function shareItem(id){
   const it = ITEM(id), p = coverOf(it);
-  const text = [`${it.name}${it.ref?' ('+it.ref+')':''}`, pathText(it,true), it.partNo?'Part no: '+it.partNo:'', it.supplier?'Supplier: '+it.supplier:'', (LOC(itemLoc(it))||{}).name||'', it.notes||''].filter(Boolean).join('\n');
+  const text = [`${it.name}${it.ref?' ('+it.ref+')':''}`, pathText(it,true), it.partNo?'Part no: '+it.partNo:'', it.supplier?'Supplier: '+it.supplier:'', locNames(it), it.notes||'', ...variantsOf(it).map(v=>`Variant: ${v.name}${v.partNo?' ('+v.partNo+')':''}`)].filter(Boolean).join('\n');
   if(p && p.blob && navigator.canShare){ const f = new File([p.blob], `${it.name}.jpg`.replace(/[\\/:*?"<>|]/g,'-'), {type:'image/jpeg'});
     if(navigator.canShare({files:[f]})){ try{ await navigator.share({files:[f], text, title:it.name}); return; }catch(e){ if(e && e.name==='AbortError') return; } } }
   shareText(text, it.name);
@@ -773,7 +889,7 @@ document.addEventListener('click', async e=>{
     case 'back': go(d.to||'today'); break;
     case 'go': go(d.to); break;
     case 'fab': sheetFab(); break;
-    case 'closesheet': if(sheetState && sheetState.kind==='viewer' && sheetState.prevSheet){ const prev=sheetState.prevSheet; sheetState=prev; if(prev.kind==='log') drawLog(); else if(prev.kind==='fault') drawFault(); else closeSheet(); } else closeSheet(); break;
+    case 'closesheet': if(sheetState && sheetState.kind==='viewer' && sheetState.prevSheet){ const prev=sheetState.prevSheet; sheetState=prev; if(prev.kind==='log') drawLog(); else if(prev.kind==='fault') drawFault(); else if(prev.kind==='variant') sheetVariant(prev.itemId, null, prev); else closeSheet(); } else closeSheet(); break;
     case 'setloc': ui.loc = d.v; render(); break;
     case 'setrloc': ui.roundsLoc = d.v; render(); break;
     case 'setstore': ui.stockStore = d.v; render(); break;
@@ -792,10 +908,10 @@ document.addEventListener('click', async e=>{
     case 'edittask': sheetTask(d.item, d.task); break;
     case 'savetask': saveTaskSheet(); break;
     case 'deltask': { const s=sheetState, it=ITEM(s.itemId); it.tasks=it.tasks.filter(t=>t.id!==s.taskId); await saveItem(it); closeSheet(); render(); toast('Check removed'); break; }
-    case 'quickdone': quickDone(d.item, d.task); break;
-    case 'log': closeSheet(); sheetLog(d.item, d.task); break;
+    case 'quickdone': quickDone(d.item, d.task, d.loc); break;
+    case 'log': closeSheet(); sheetLog(d.item, d.task, d.loc); break;
     case 'fablog': sheetPickItem('Which part did you check?', it=>{ closeSheet(); sheetLog(it.id); }); break;
-    case 'lres': syncLogDraft(); sheetState.draft.result = d.v; if(d.v==='replaced') sheetState.draft.takeStock = true; drawLog(); break;
+    case 'lres': syncLogDraft(); sheetState.draft.result = d.v; if(d.v==='replaced'){ const it=ITEM(sheetState.draft.itemId), VS=variantsOf(it); if(VS.length){ const pick=VS.find(v=>(+v.qty||0)>0); sheetState.draft.takeStock=!!pick; sheetState.draft.takeVar=pick?pick.id:''; } else sheetState.draft.takeStock = true; } drawLog(); break;
     case 'logphoto': syncLogDraft(); { const st=sheetState; pickPhoto({itemId:st.draft.itemId, logId:st.draft.id, then:()=>{ sheetState=st; drawLog(); }}, !!d.cam); } break;
     case 'savelog': saveLogSheet(); break;
     case 'newfault': closeSheet(); sheetFault(d.item||null); break;
@@ -804,13 +920,13 @@ document.addEventListener('click', async e=>{
     case 'fstat': sheetState.f.note = val('fl_note'); { const ac=$('#fl_action'); if(ac) sheetState.f.action=ac.value; } sheetState.f.status = d.v; drawFault(); break;
     case 'faultphoto': { const st=sheetState; st.f.note=val('fl_note'); pickPhoto({itemId:st.f.itemId, logId:st.f.id, then:()=>{ sheetState=st; drawFault(); }}, !!d.cam); break; }
     case 'faultpick': { const st=sheetState; st.f.note=val('fl_note'); sheetPickItem('Which part?', it=>{ st.f.itemId=it.id; photosOfLog(st.f.id).forEach(p=>{ p.itemId=it.id; savePhoto(p); }); sheetState=st; drawFault(); }); break; }
-    case 'fshare': { const f=sheetState.f, it=ITEM(f.itemId); shareText(`Part needed: ${it.name}${it.partNo?' ('+it.partNo+')':''}\nFor: ${pathText(it)}${itemLoc(it)?' – '+(LOC(itemLoc(it))||{}).name:''}\nProblem: ${f.note}`, 'Part request'); break; }
+    case 'fshare': { const f=sheetState.f, it=ITEM(f.itemId); shareText(`Part needed: ${it.name}${it.partNo?' ('+it.partNo+')':''}\nFor: ${pathText(it)}${locNames(it)?' – '+locNames(it):''}\nWhere: ${whereText(f)||'—'}\nProblem: ${f.note}`, 'Part request'); break; }
     case 'savefault': saveFaultSheet(); break;
     case 'pickone': { const it=ITEM(d.id); if(sheetState && sheetState.onPick) sheetState.onPick(it); break; }
     case 'picknone': if(sheetState && sheetState.onPick) sheetState.onPick(null); break;
     case 'addphoto': closeSheet(); pickPhoto({itemId:d.item||null, then: d.item ? null : (ps)=>{ toast(ps.length===1?'Photo saved to Unsorted':'Photos saved to Unsorted', [['Sort now', ()=>go('inbox')]]); render(); }}, !!d.cam); break;
     case 'viewphoto': sheetPhoto(d.id); break;
-    case 'delphoto': { const p=S.photos.get(d.id); const prev = sheetState && sheetState.prevSheet; await deletePhoto(d.id, true); if(prev){ sheetState=prev; prev.kind==='log'?drawLog():drawFault(); } else { closeSheet(); render(); } toast('Photo deleted'); break; }
+    case 'delphoto': { const p=S.photos.get(d.id); const prev = sheetState && sheetState.prevSheet; await deletePhoto(d.id, true); if(prev){ sheetState=prev; prev.kind==='log'?drawLog():prev.kind==='variant'?sheetVariant(prev.itemId,null,prev):drawFault(); } else { closeSheet(); render(); } toast('Photo deleted'); break; }
     case 'coverphoto': { const p=S.photos.get(d.id); photosOf(p.itemId).forEach(x=>{ if(x.cover){ x.cover=false; savePhoto(x); } }); p.cover=true; await savePhoto(p); closeSheet(); render(); toast('Set as the main photo'); break; }
     case 'assignphoto': { const pid=d.id; sheetPickItem('Which part is in the photo?', async it=>{ const p=S.photos.get(pid); p.itemId=it.id; await savePhoto(p); closeSheet(); render(); toast(`Photo added to ${it.name}`, [['Open', ()=>go('item/'+it.id)]]); }, {top:`<li><button class="li" data-act="newfromphoto" data-id="${pid}"><span class="thumb">${ICON.plus}</span><span class="main"><span class="name">It's a new part</span><span class="sub">Add it to the list with this photo</span></span></button></li>`}); break; }
     case 'newfromphoto': { const pid=d.id; closeSheet(); sheetItem(null, {}); const orig=saveItemSheet; sheetState.afterSave = pid; break; }
@@ -825,14 +941,27 @@ document.addEventListener('click', async e=>{
       const c=CAT(id); c.deleted=true; touch(c); await saveCats(); rebuild(); closeSheet(); go('sections'); render(); toast('Section removed'); break; }
     case 'catmove': { const C=cats(), i=C.findIndex(c=>c.id===d.id), j=i+(+d.d); if(j<0||j>=C.length) break; C.forEach((c,k)=>c.order=k); [C[i].order, C[j].order]=[C[j].order, C[i].order]; C.forEach(touch); await saveCats(); render(); break; }
     case 'editloc': sheetLoc(d.id); break;
-    case 'saveloc': { const name=val('p_name'); if(!name){ toast('Give the place a name.'); break; } let l=sheetState.id?LOC(sheetState.id):null; if(!l){ l={id:uid(), order:locs().length}; S.locs.push(l); } Object.assign(l,{name, short:val('p_short')||name}); touch(l); await saveLocs(); closeSheet(); render(); break; }
+    case 'saveloc': { const name=val('p_name'); if(!name){ toast('Give the place a name.'); break; } let l=sheetState.id?LOC(sheetState.id):null; if(!l){ l={id:uid(), order:locs().length}; S.locs.push(l); } const cnt=Math.max(0, Math.min(80, +val('p_count')||0)), rows=val('p_rows').split(',').map(x=>x.trim()).filter(Boolean).slice(0,4);
+      Object.assign(l,{name, short:val('p_short')||name, points: cnt ? {rows: rows.length?rows:['Row'], count:cnt} : null}); touch(l); await saveLocs(); closeSheet(); render(); break; }
     case 'delloc': { const l=LOC(sheetState.id); l.deleted=true; touch(l); await saveLocs(); closeSheet(); render(); break; }
     case 'locmove': { const L=locs(), i=L.findIndex(c=>c.id===d.id), j=i+(+d.d); if(j<0||j>=L.length) break; L.forEach((c,k)=>c.order=k); [L[i].order,L[j].order]=[L[j].order,L[i].order]; L.forEach(touch); await saveLocs(); render(); break; }
-    case 'qty': { const it=ITEM(d.id); const old=it.stock.qty||0; it.stock.qty=Math.max(0, old+(+d.d)); await saveItem(it); await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by:S.settings.name||'', note:`${+d.d>0?'Added':'Used'} 1. ${it.stock.qty} left`}); render(); break; }
+    case 'qty': { const it=ITEM(d.id), st=stockOf(it, d.var); if(!st) break; const old=+st.qty||0; st.qty=Math.max(0, old+(+d.d)); await saveItem(it); await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by:S.settings.name||'', note:`${d.var?st.name+': ':''}${+d.d>0?'Added':'Used'} 1. ${st.qty} left`}); render(); break; }
+    case 'floc': el.classList.toggle('on'); break;
+    case 'editvariant': sheetVariant(d.item, d.var||null); break;
+    case 'savevariant': saveVariantSheet(); break;
+    case 'delvariant': { const st=sheetState, it=ITEM(st.itemId); const v=(it.variants||[]).find(x=>x.id===st.v.id); if(v){ v.deleted=true; } st.saved=true; await saveItem(it); photosOfVariant(st.v.id).forEach(p=>deletePhoto(p.id,true)); closeSheet(); render(); toast('Variant removed'); break; }
+    case 'varphoto': { readVariantForm(); const st=sheetState; pickPhoto({itemId:st.itemId, variantId:st.v.id, then:()=>{ sheetState=st; sheetVariant(st.itemId, null, st); }}, !!d.cam); break; }
+    case 'wloc': { whereSync(); const o=whereTarget(); if(o.loc!==d.v){ o.points=[]; } o.loc = o.loc===d.v ? '' : d.v; whereRedraw(); break; }
+    case 'wpt': { whereSync(); const o=whereTarget(); const set=new Set(o.points||[]); set.has(d.v)?set.delete(d.v):set.add(d.v); o.points=[...set].sort((a,b)=>collator.compare(a,b)); whereRedraw(); break; }
+    case 'wclear': { whereSync(); whereTarget().points=[]; whereRedraw(); break; }
+    case 'vtake': { syncLogDraft(); sheetState.draft.takeVar = d.v; sheetState.draft.takeStock = true; drawLog(); break; }
     case 'stocktake': ui.inStocktake = !ui.inStocktake; render(); break;
     case 'newstock': sheetItem(null, {}); setTimeout(()=>{ const det=$('#layer details.more'); if(det) det.open=true; }, 30); break;
-    case 'orderlist': { const low=live(S.items).filter(it=>it.stock&&it.stock.min!=null&&(it.stock.qty||0)<=it.stock.min);
-      shareText('Spares to order:\n'+low.map(it=>`• ${it.name}${it.partNo?' ('+it.partNo+')':''}: have ${it.stock.qty||0}, order at ${it.stock.min}${it.supplier?' – '+it.supplier:''}`).join('\n'), 'Spares to order'); break; }
+    case 'orderlist': { const lines=[];
+      for(const it of live(S.items).filter(isLow)){ const VS=variantsOf(it);
+        if(VS.length){ VS.filter(lowOne).forEach(v=>lines.push(`• ${it.name} – ${v.name}${v.partNo||it.partNo?' ('+(v.partNo||it.partNo)+')':''}: have ${v.qty||0}, order at ${v.min}${it.supplier?' – '+it.supplier:''}`)); if(it.stock&&it.stock.min!=null&&(stockTotal(it)||0)<=it.stock.min) lines.push(`• ${it.name} (all variants): have ${stockTotal(it)||0}, order at ${it.stock.min}`); }
+        else lines.push(`• ${it.name}${it.partNo?' ('+it.partNo+')':''}: have ${it.stock.qty||0}, order at ${it.stock.min}${it.supplier?' – '+it.supplier:''}`); }
+      shareText('Spares to order:\n'+lines.join('\n'), 'Spares to order'); break; }
     case 'setname': { const n = prompt('Your name (shown on checks you log):', S.settings.name||''); if(n!=null){ S.settings.name=n.trim(); await saveSettings(); render(); } break; }
     case 'reload': location.reload(); break;
     case 'loadstarter': loadStarter(); break;
@@ -861,7 +990,7 @@ document.addEventListener('change', async e=>{
   const el = e.target;
   if(el.id==='camIn' || el.id==='galIn'){ const fs=[...(el.files||[])]; if(fs.length) await takeFiles(fs); else photoTarget=null; }
   else if(el.id==='fileIn'){ const f=el.files&&el.files[0]; if(f) importFile(f); }
-  else if(el.dataset && el.dataset.qty){ const it=ITEM(el.dataset.qty); const v=el.value.trim()===''?null:+el.value.replace(',','.'); if(v!=null && isNaN(v)) return; const old=it.stock.qty; it.stock.qty=v; await saveItem(it); await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by:S.settings.name||'', note:`${ui.inStocktake?'Stocktake':'Count'}: ${old==null?'—':old} → ${v==null?'—':v}`}); render(); }
+  else if(el.dataset && el.dataset.qty){ const it=ITEM(el.dataset.qty), st=stockOf(it, el.dataset.var); if(!st) return; const v=el.value.trim()===''?null:+el.value.replace(',','.'); if(v!=null && isNaN(v)) return; const old=st.qty; st.qty=v; await saveItem(it); await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by:S.settings.name||'', note:`${el.dataset.var?st.name+' – ':''}${ui.inStocktake?'Stocktake':'Count'}: ${old==null?'—':old} → ${v==null?'—':v}`}); render(); }
   else if(el.id==='soonDays'){ S.settings.soonDays = Math.max(0, Math.min(60, +el.value||0)); await saveSettings(); D.dueCache=null; }
   else if(el.id==='autoSync'){ S.settings.autoSync = el.checked; await saveSettings(); }
 });
@@ -878,6 +1007,7 @@ function download(blob, name){ const a=document.createElement('a'); a.href=URL.c
 const stamp = () => { const d=new Date(); return `${d.getFullYear()}-${z2(d.getMonth()+1)}-${z2(d.getDate())}`; };
 async function exportData(withPhotos){
   const snap = snapshot();
+  S.settings.lastBackup = nowISO(); saveSettings();
   if(!withPhotos){ download(new Blob([JSON.stringify(snap)], {type:'application/json'}), `farm-maintenance-${stamp()}.json`); toast('Backup saved to Downloads'); return; }
   if(!window.JSZip){ toast('The zip tool didn’t load. Open the app once with signal.'); return; }
   toast('Packing photos…');
@@ -888,10 +1018,10 @@ async function exportData(withPhotos){
 }
 function exportCSV(){
   const cell = v => { const s=String(v==null?'':v); return /[",\n;]/.test(s) ? '"'+s.replace(/"/g,'""')+'"' : s; };
-  const rows = [['Section','Part path','List no.','Place','Spare type','Part no.','Supplier','Check','Interval','Last done','Last result','Next due','Status','In stock','Store']];
+  const rows = [['Section','Part path','List no.','Place','Spare type','Part no.','Supplier','Check','Interval','Last done','Last result','Next due','Status','In stock','Store','Variants']];
   for(const it of live(S.items).sort((a,b)=>collator.compare(pathText(a),pathText(b)))){
-    const base = [(CAT(itemCat(it))||{}).name, pathText(it), it.ref, (LOC(itemLoc(it))||{}).name, it.cls, it.partNo, it.supplier];
-    const stock = [it.stock&&it.stock.qty!=null?it.stock.qty:'', it.stock&&it.stock.store||''];
+    const base = [(CAT(itemCat(it))||{}).name, pathText(it), it.ref, locNames(it), it.cls, it.partNo, it.supplier];
+    const stock = [stockTotal(it)??'', storesOf(it).join(' / '), variantsOf(it).map(v=>`${v.name}: ${v.qty??'—'}${v.store?' @ '+v.store:''}`).join('; ')];
     if(!(it.tasks||[]).length) rows.push([...base, '', '', '', '', '', '', ...stock]);
     for(const t of (it.tasks||[])){ const x=taskState(it,t); rows.push([...base, t.what, everyText(t), x.last?fmtDate(x.last.at):'', x.last?(RESULTS[x.last.result]||{}).label:'', x.next?fmtDate(x.next):'', {over:'Overdue',due:'Due',ok:'OK',new:'Not done yet',none:'As needed'}[x.st], ...stock]); }
   }
@@ -949,7 +1079,7 @@ async function importPartsCamera(zip){
     const f = zip.file(ph.file); if(!f) continue;
     const blob = await f.async('blob'); let thumb=null; try{ thumb=(await shrink(blob,320,0.7)).thumb; }catch(e){}
     let it = null;
-    if(ph.part){ const cands = live(S.items).filter(x=>x.ref===ph.part); const want = placeMap[ph.parlour]; it = (want && cands.find(x=>itemLoc(x)===want.id)) || cands[0] || null; }
+    if(ph.part){ const cands = live(S.items).filter(x=>x.ref===ph.part); const want = placeMap[ph.parlour]; it = (want && cands.find(x=>itemLocs(x).includes(want.id))) || cands[0] || null; }
     const rec = {id:'pc-'+ph.id, itemId:it?it.id:null, logId:null, takenAt:ph.takenAt||nowISO(), caption:[ph.part, ph.caption, ph.point].filter(Boolean).join(' · '), blob, thumb, w:ph.w, h:ph.h, bytes:blob.size, by:'Parts Camera', driveId:null, pick:ph.pick};
     if(ph.pick && it) rec.cover = true;
     touch(rec); S.photos.set(rec.id, rec); await put('photos', rec); it?linked++:loose++;
@@ -1019,7 +1149,8 @@ const Drive = {
       for(const p of live(S.photos).filter(p=>!p.driveId && p.blob)){
         const it = p.itemId ? S.items.get(p.itemId) : null, c = it ? CAT(itemCat(it)) : null;
         const folder = await this.folder(c ? c.name.replace(/[\\/]/g,'-') : 'Unsorted', photosRoot);
-        const d = new Date(p.takenAt), name = `${it?pathText(it).replace(/[\\/:*?"<>|]+/g,'-'):'Unsorted'} ${d.getFullYear()}-${z2(d.getMonth()+1)}-${z2(d.getDate())} ${z2(d.getHours())}${z2(d.getMinutes())} ${p.id.slice(-4)}.jpg`;
+        const vv = it && p.variantId ? variantsOf(it).find(x=>x.id===p.variantId) : null;
+        const d = new Date(p.takenAt), name = `${it?pathText(it).replace(/[\\/:*?"<>|]+/g,'-')+(vv?' - '+vv.name.replace(/[\\/:*?"<>|]+/g,'-'):''):'Unsorted'} ${d.getFullYear()}-${z2(d.getMonth()+1)}-${z2(d.getDate())} ${z2(d.getHours())}${z2(d.getMinutes())} ${p.id.slice(-4)}.jpg`;
         p.driveId = await this.upload({name, parents:[folder], description: [it?pathText(it):'', p.caption||'', p.by?'By '+p.by:''].filter(Boolean).join('\n'), appProperties:{fmId:p.id}}, p.blob, 'image/jpeg');
         p.driveAt = nowISO(); S.photos.set(p.id, p); await put('photos', p); sent++; renderPill();
         S.settings.dirty = true;
@@ -1113,6 +1244,8 @@ async function start(){
   const OLD = '2000-01-01T00:00:00.000Z';
   if(!S.cats.length){ S.cats = DEFAULT_CATS.map((c,i)=>({id:c[0], name:c[1], color:c[2], order:i, updatedAt:OLD})); await put('meta', S.cats, 'cats'); }
   if(!S.locs.length){ S.locs = [['l1','Parlour 1','P1'],['l2','Parlour 2','P2'],['l3','Dairy & milk tanks','Dairy'],['l4','Farm / site','Site']].map((l,i)=>({id:l[0], name:l[1], short:l[2], order:i, updatedAt:OLD})); await put('meta', S.locs, 'locs'); }
+  let mig = false; for(const id of ['l1','l2']){ const l=LOC(id); if(l && !('points' in l)){ l.points = {rows:['Left','Right'], count:16}; mig = true; } }
+  if(mig) await put('meta', S.locs, 'locs');
   needRebuild = true; render();
   if('serviceWorker' in navigator && (location.protocol==='https:' || location.hostname==='localhost')){
     navigator.serviceWorker.register('sw.js').then(reg=>{ reg.addEventListener('updatefound', ()=>{ const w=reg.installing; w && w.addEventListener('statechange', ()=>{ if(w.state==='installed' && navigator.serviceWorker.controller){ S.settings.updateReady=true; render(); } }); }); }).catch(()=>{});

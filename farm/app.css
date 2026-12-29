@@ -227,3 +227,8 @@ details.more summary{cursor:pointer;color:var(--accent);font-weight:600;padding:
 .colors button.on{border-color:var(--ink)}
 .bar-prog{height:6px;border-radius:3px;background:var(--surface-2);overflow:hidden;margin-top:6px}
 .bar-prog i{display:block;height:100%;background:var(--ok)}
+.ptrow{display:flex;gap:8px;align-items:flex-start;margin:6px 0}
+.ptname{font:600 13px var(--f-body);color:var(--ink-2);width:46px;flex:none;padding-top:8px}
+.pts{display:flex;flex-wrap:wrap;gap:5px;flex:1}
+.pts button{width:40px;height:38px;border:1px solid var(--line);background:var(--surface);border-radius:6px;font:600 14px var(--f-mono);color:var(--ink-2)}
+.pts button.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
