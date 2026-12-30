@@ -2,7 +2,7 @@
    Everything is stored on the phone (IndexedDB). Google Drive is an optional backup
    that photos and data are sent to when there is signal. */
 'use strict';
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -509,7 +509,7 @@ function vPlaces(){
   const L = locs();
   const storeNames = [...new Set(live(S.items).flatMap(storesOf))];
   let h = `<p class="fine">Places are where equipment is (Parlour 1, Parlour 2, Dairy…). Use them to filter the lists and rounds.</p>`;
-  h += `<div class="card"><ul class="list">${L.map((l,i)=>`<li><div class="li"><span class="thumb">${ICON.pin}</span><button style="all:unset;flex:1;min-width:0;cursor:pointer" data-act="editloc" data-id="${l.id}"><span class="name">${esc(l.name)}</span><span class="sub">Short name: ${esc(l.short||'')}${l.points&&l.points.count?` · ${l.points.rows.length} × ${l.points.count} points`:''} · ${plural(live(S.items).filter(it=>ownLocs(it).includes(l.id)).length,'part')}</span></button>
+  h += `<div class="card"><ul class="list">${L.map((l,i)=>`<li><div class="li"><span class="thumb">${ICON.pin}</span><button style="all:unset;flex:1;min-width:0;cursor:pointer" data-act="editloc" data-id="${l.id}"><span class="name">${esc(l.name)}</span><span class="sub">Short name: ${esc(l.short||'')}${(l.pointSets||[]).length?' · '+esc(l.pointSets.map(x=>`${x.name} ${x.rows.length>1?x.rows.length+' × ':''}${x.count}`).join(', ')):''} · ${plural(live(S.items).filter(it=>ownLocs(it).includes(l.id)).length,'part')}</span></button>
     <button class="iconbtn" data-act="locmove" data-id="${l.id}" data-d="-1" ${i===0?'disabled':''} aria-label="Move up">${ICON.up}</button><button class="iconbtn" data-act="locmove" data-id="${l.id}" data-d="1" ${i===L.length-1?'disabled':''} aria-label="Move down">${ICON.down}</button></div></li>`).join('')}</ul></div>
     <div class="row" style="margin-top:10px"><button class="btn" data-act="editloc">${ICON.plus}New place</button></div>
     <div class="sec"><h2>Stores in use</h2></div><p class="fine">${storeNames.length?storeNames.map(esc).join(' · '):'None yet.'} Stores are typed on each spare (Edit → In stock).</p>`;
@@ -564,27 +564,61 @@ async function saveVariantSheet(){
   closeSheet(); render(); toast(st.isNew ? 'Variant added' : 'Variant saved');
 }
 
-/* ---- where exactly: place, milking points (e.g. Left 7 and 8), free text ---- */
-function pointsOf(loc){ const l=LOC(loc); const pc=l && l.points; if(!pc || !pc.count || !(pc.rows||[]).length) return null; return pc; }
-const ptId = (pc, r, n) => pc.rows.length>1 ? `${pc.rows[r].trim().charAt(0).toUpperCase()}${n}` : String(n);
-function ptLabel(loc, ids){ const pc=pointsOf(loc); if(!ids || !ids.length) return '';
-  if(!pc || pc.rows.length<2) return (pc?'Point ':'')+ids.join(', ');
-  return pc.rows.map((row,r)=>{ const ns=ids.filter(id=>id.charAt(0)===row.trim().charAt(0).toUpperCase()).map(id=>id.slice(1)); return ns.length ? `${row} ${ns.join(', ')}` : ''; }).filter(Boolean).join('; '); }
-function whereText(o){ const bits=[]; if(o.loc && LOC(o.loc)) bits.push(LOC(o.loc).short||LOC(o.loc).name); const pl=ptLabel(o.loc, o.points); if(pl) bits.push(pl); if(o.pos) bits.push(o.pos); return bits.join(' · '); }
+/* ---- where exactly: place, kind of point (clusters, feeding bays…), numbers, free text ----
+   A place has point sets, e.g. Clusters (Left/Right × 30) and Feeding bays (Left/Right × 30).
+   A point id is "<set>:<row letter><n>", e.g. "cl:L7"; with one row just "cl:7".
+   Sets marked "pair" share one pulsator between two clusters (1–2, 3–4…): pulsation parts show the pairs outlined. */
+function setsOf(loc){ const l=LOC(loc); if(!l) return []; return (l.pointSets||[]).filter(x=>x && x.count>0 && (x.rows||[]).length); }
+const rowKey = row => row.trim().charAt(0).toUpperCase();
+const ptId = (ps, r, n) => `${ps.id}:${ps.rows.length>1 ? rowKey(ps.rows[r]) : ''}${n}`;
+function ptLabel(loc, ids, it){ if(!ids || !ids.length) return '';
+  const sets = setsOf(loc), out = [];
+  const bySet = {}; ids.forEach(id=>{ const k = id.includes(':') ? id.split(':')[0] : (sets[0]?sets[0].id:'cl'); (bySet[k]=bySet[k]||[]).push(id.includes(':') ? id.split(':')[1] : id); });
+  for(const [k, list] of Object.entries(bySet)){
+    const ps = sets.find(x=>x.id===k) || {name:'Point', rows:['Left','Right']};
+    let txt;
+    if(ps.rows.length>1){ txt = ps.rows.map(row=>{ const ns=list.filter(x=>x.charAt(0)===rowKey(row)).map(x=>x.slice(1)); return ns.length ? `${row} ${ns.join(', ')}` : ''; }).filter(Boolean).join('; '); }
+    else txt = list.join(', ');
+    let extra = '';
+    if(ps.pair && it && itemCat(it)==='pul'){ const pul=[...new Set(list.map(x=>Math.ceil(+x.replace(/^\D/,'')/2)))].filter(n=>n>0); if(pul.length) extra = ` (pulsator${pul.length>1?'s':''} ${pul.join(', ')})`; }
+    out.push(`${singular(ps.name)} ${txt}${extra}`);
+  }
+  return out.join(' · ');
+}
+const singular = n => /ies$/i.test(n) ? n.replace(/ies$/i,'y') : /s$/i.test(n) ? n.slice(0,-1) : n;
+function whereText(o){ const bits=[]; if(o.loc && LOC(o.loc)) bits.push(LOC(o.loc).short||LOC(o.loc).name); const it=o.itemId?S.items.get(o.itemId):null; const pl=ptLabel(o.loc, o.points, it); if(pl) bits.push(pl); if(o.pos) bits.push(o.pos); return bits.join(' · '); }
+function defaultSet(sets, it){ if(!sets.length) return null; const c = it ? itemCat(it) : '';
+  const want = c==='feed' ? /bay|feed/i : /cluster|point/i; return (sets.find(x=>want.test(x.name)) || sets[0]).id; }
 function whereHTML(o, it){
   const opts = it && itemLocs(it).length ? itemLocs(it) : locs().map(l=>l.id);
-  const pc = o.loc ? pointsOf(o.loc) : null, sel = new Set(o.points||[]);
+  const sets = o.loc ? setsOf(o.loc) : [], sel = new Set(o.points||[]);
+  if(sets.length && !sets.some(x=>x.id===o.pset)) o.pset = defaultSet(sets, it);
+  const ps = sets.find(x=>x.id===o.pset);
   let h = `<div class="sec"><h2>Where</h2></div>`;
   if(opts.length>1 || !o.loc) h += `<div class="seg">${opts.map(id=>`<button class="${o.loc===id?'on':''}" data-act="wloc" data-v="${id}">${esc((LOC(id)||{}).name||'')}</button>`).join('')}</div>`;
   else h += `<p class="fine" style="margin:0">${esc((LOC(o.loc)||{}).name||'')}</p>`;
-  if(pc){
-    h += `<p class="fine">Which milking points? Tap all that apply.${sel.size?` <b>${esc(ptLabel(o.loc,[...sel]))}</b>`:''}</p>`;
-    pc.rows.forEach((row,r)=>{ h += `<div class="ptrow"><span class="ptname">${esc(row)}</span><div class="pts">${Array.from({length:pc.count},(_,i)=>{ const id=ptId(pc,r,i+1); return `<button class="${sel.has(id)?'on':''}" data-act="wpt" data-v="${id}" aria-label="${esc(row)} ${i+1}">${i+1}</button>`; }).join('')}</div></div>`; });
-    if(sel.size) h += `<button class="btn small ghost" data-act="wclear" style="margin-top:4px">Clear points</button>`;
+  if(ps){
+    if(sets.length>1) h += `<div class="seg" style="margin-top:8px">${sets.map(x=>{ const n=[...sel].filter(id=>id.startsWith(x.id+':')).length; return `<button class="${x.id===ps.id?'on':''}" data-act="wset" data-v="${x.id}">${esc(x.name)}${n?` (${n})`:''}</button>`; }).join('')}</div>`;
+    const pairs = ps.pair && it && itemCat(it)==='pul';
+    h += `<p class="fine">Which ${esc(ps.name.toLowerCase())}? Tap all that apply.${pairs?' Dotted boxes = clusters that share a pulsator.':''}${ps.note?` <span class="muted">${esc(ps.note)}</span>`:''}</p>`;
+    if(sel.size) h += `<p class="fine" style="margin-top:-2px"><b>${esc(ptLabel(o.loc,[...sel], it))}</b></p>`;
+    ps.rows.forEach((row,r)=>{
+      const btn = n => { const id=ptId(ps,r,n); return `<button class="${sel.has(id)?'on':''}" data-act="wpt" data-v="${id}" aria-label="${esc(row)} ${n}">${n}</button>`; };
+      let cells = '';
+      if(pairs){ for(let n=1;n<=ps.count;n+=2){ cells += `<span class="pair" title="Pulsator ${Math.ceil(n/2)}">${btn(n)}${n+1<=ps.count?btn(n+1):''}</span>`; } }
+      else for(let n=1;n<=ps.count;n++) cells += btn(n);
+      h += `<div class="ptrow">${ps.rows.length>1?`<span class="ptname">${esc(row)}</span>`:''}<div class="pts">${cells}</div></div>`; });
+    if(sel.size) h += `<button class="btn small ghost" data-act="wclear" style="margin-top:4px">Clear</button>`;
   }
   h += `<label class="f"><span>Exact spot (optional)</span><input id="w_pos" class="input" value="${esc(o.pos||'')}" placeholder="e.g. first two units, above the receiver"></label>`;
   return h;
 }
+const PARLOUR_LAYOUTS = {
+  l1: [{id:'cl', name:'Clusters', rows:['Left','Right'], count:30, pair:true, note:'One cluster per bay.'},
+       {id:'bay', name:'Feeding bays', rows:['Left','Right'], count:30}],
+  l2: [{id:'cl', name:'Clusters', rows:['Cluster'], count:30, pair:true, note:'Swing-over: cluster n serves Left n and Right n.'},
+       {id:'bay', name:'Feeding bays', rows:['Left','Right'], count:30}],
+};
 function whereTarget(){ return sheetState && (sheetState.draft || sheetState.f); }
 function whereSync(){ const o=whereTarget(); if(!o) return; if(sheetState.draft) syncLogDraft(); else { o.note = val('fl_note'); const a=$('#fl_action'); if(a) o.action=a.value; } const w=$('#w_pos'); if(w) o.pos=w.value.trim(); }
 function whereRedraw(){ if(sheetState.draft) drawLog(); else drawFault(); }
@@ -777,15 +811,27 @@ function sheetCat(id){
 }
 function sheetLoc(id){
   const l = id ? LOC(id) : {name:'', short:''};
-  openSheet(id ? 'Edit place' : 'New place', `<label class="f"><span>Name</span><input id="p_name" class="input" value="${esc(l.name)}" placeholder="e.g. Parlour 2"></label>
-    <label class="f"><span>Short name (for tags)</span><input id="p_short" class="input" value="${esc(l.short||'')}" placeholder="e.g. P2" maxlength="12"></label>
-    <div class="sec"><h2>Milking points / clusters</h2></div>
-    <p class="fine" style="margin-top:0">Numbered points let you log exactly where you worked, e.g. Left 7 and 8. Leave the count empty for places without them.</p>
-    <div class="two"><label class="f"><span>Rows (comma between)</span><input id="p_rows" class="input" value="${esc(((l.points&&l.points.rows)||['Left','Right']).join(', '))}" placeholder="Left, Right"></label>
-    <label class="f"><span>Points per row</span><input id="p_count" class="input" type="number" min="0" max="80" value="${l.points&&l.points.count?esc(l.points.count):''}" placeholder="e.g. 16"></label></div>
-    ${id?`<button class="btn bad small" style="margin-top:16px" data-act="delloc">${ICON.trash}Remove place</button><p class="fine">Parts in this place keep their details; their place becomes “not set”.</p>`:''}`,
-    `<button class="btn ghost" data-act="closesheet">Cancel</button><button class="btn" data-act="saveloc">Save</button>`);
-  sheetState = {kind:'loc', id};
+  sheetState = {kind:'loc', id, name:l.name, short:l.short||'', sets: JSON.parse(JSON.stringify(l.pointSets||[]))};
+  drawLocSheet();
+}
+function readLocSheet(){ const st=sheetState; if(!$('#p_name')) return; st.name=val('p_name'); st.short=val('p_short');
+  st.sets.forEach((x,k)=>{ x.name=val('ps_name_'+k)||x.name; x.rows=val('ps_rows_'+k).split(',').map(r=>r.trim()).filter(Boolean).slice(0,4); x.count=Math.max(0, Math.min(99, +val('ps_count_'+k)||0)); const pr=$('#ps_pair_'+k); x.pair=!!(pr&&pr.checked); x.note=val('ps_note_'+k); }); }
+function drawLocSheet(){
+  const st = sheetState, id = st.id;
+  const body = `<label class="f"><span>Name</span><input id="p_name" class="input" value="${esc(st.name)}" placeholder="e.g. Parlour 2"></label>
+    <label class="f"><span>Short name (for tags)</span><input id="p_short" class="input" value="${esc(st.short)}" placeholder="e.g. P2" maxlength="12"></label>
+    <div class="sec"><h2>Numbered points</h2></div>
+    <p class="fine" style="margin-top:0">Clusters, feeding bays or anything else with numbers, so you can log exactly where you worked (e.g. Left cluster 7 and 8).</p>
+    ${st.sets.map((x,k)=>`<div class="card pad" style="margin-top:8px">
+      <div class="row"><b class="grow">${esc(x.name||'New kind')}</b><button class="iconbtn" data-act="psdel" data-i="${k}" aria-label="Remove">${ICON.trash}</button></div>
+      <div class="two"><label class="f" style="margin-top:4px"><span>Name</span><input id="ps_name_${k}" class="input" value="${esc(x.name||'')}" placeholder="Clusters"></label>
+      <label class="f" style="margin-top:4px"><span>How many per row</span><input id="ps_count_${k}" class="input" type="number" min="0" max="99" value="${x.count||''}"></label></div>
+      <label class="f"><span>Rows (comma between; one row if shared)</span><input id="ps_rows_${k}" class="input" value="${esc((x.rows||[]).join(', '))}" placeholder="Left, Right"></label>
+      <label class="li" style="padding:10px 0 0;min-height:0"><input type="checkbox" id="ps_pair_${k}" ${x.pair?'checked':''} style="width:22px;height:22px"><span>Two share one pulsator (1–2, 3–4…)</span></label>
+      <label class="f"><span>Note (optional)</span><input id="ps_note_${k}" class="input" value="${esc(x.note||'')}" placeholder="e.g. swing-over: cluster n serves Left n and Right n"></label></div>`).join('')}
+    <div class="row" style="margin-top:8px"><button class="btn small ghost" data-act="psadd">${ICON.plus}Add a kind of point</button></div>
+    ${id?`<button class="btn bad small" style="margin-top:16px" data-act="delloc">${ICON.trash}Remove place</button><p class="fine">Parts in this place keep their details; their place becomes “not set”.</p>`:''}`;
+  openSheet(id ? 'Edit place' : 'New place', body, `<button class="btn ghost" data-act="closesheet">Cancel</button><button class="btn" data-act="saveloc">Save</button>`);
 }
 function sheetItemMenu(id){
   const it = ITEM(id);
@@ -941,8 +987,11 @@ document.addEventListener('click', async e=>{
       const c=CAT(id); c.deleted=true; touch(c); await saveCats(); rebuild(); closeSheet(); go('sections'); render(); toast('Section removed'); break; }
     case 'catmove': { const C=cats(), i=C.findIndex(c=>c.id===d.id), j=i+(+d.d); if(j<0||j>=C.length) break; C.forEach((c,k)=>c.order=k); [C[i].order, C[j].order]=[C[j].order, C[i].order]; C.forEach(touch); await saveCats(); render(); break; }
     case 'editloc': sheetLoc(d.id); break;
-    case 'saveloc': { const name=val('p_name'); if(!name){ toast('Give the place a name.'); break; } let l=sheetState.id?LOC(sheetState.id):null; if(!l){ l={id:uid(), order:locs().length}; S.locs.push(l); } const cnt=Math.max(0, Math.min(80, +val('p_count')||0)), rows=val('p_rows').split(',').map(x=>x.trim()).filter(Boolean).slice(0,4);
-      Object.assign(l,{name, short:val('p_short')||name, points: cnt ? {rows: rows.length?rows:['Row'], count:cnt} : null}); touch(l); await saveLocs(); closeSheet(); render(); break; }
+    case 'saveloc': { readLocSheet(); const st=sheetState; if(!st.name){ toast('Give the place a name.'); break; } let l=st.id?LOC(st.id):null; if(!l){ l={id:uid(), order:locs().length}; S.locs.push(l); }
+      const used = new Set(); const sets = st.sets.filter(x=>x.count>0 && x.name).map(x=>{ let k = x.id || (/cluster/i.test(x.name)?'cl':/bay|feed/i.test(x.name)?'bay':x.name.toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,6)||'p'); while(used.has(k)) k+='x'; used.add(k); return Object.assign({}, x, {id:k, rows:x.rows.length?x.rows:['Row']}); });
+      Object.assign(l, {name:st.name, short:st.short||st.name, pointSets:sets}); delete l.points; touch(l); await saveLocs(); closeSheet(); render(); break; }
+    case 'psadd': readLocSheet(); sheetState.sets.push({id:'', name:'', rows:['Left','Right'], count:30, pair:false}); drawLocSheet(); break;
+    case 'psdel': readLocSheet(); sheetState.sets.splice(+d.i,1); drawLocSheet(); break;
     case 'delloc': { const l=LOC(sheetState.id); l.deleted=true; touch(l); await saveLocs(); closeSheet(); render(); break; }
     case 'locmove': { const L=locs(), i=L.findIndex(c=>c.id===d.id), j=i+(+d.d); if(j<0||j>=L.length) break; L.forEach((c,k)=>c.order=k); [L[i].order,L[j].order]=[L[j].order,L[i].order]; L.forEach(touch); await saveLocs(); render(); break; }
     case 'qty': { const it=ITEM(d.id), st=stockOf(it, d.var); if(!st) break; const old=+st.qty||0; st.qty=Math.max(0, old+(+d.d)); await saveItem(it); await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by:S.settings.name||'', note:`${d.var?st.name+': ':''}${+d.d>0?'Added':'Used'} 1. ${st.qty} left`}); render(); break; }
@@ -953,6 +1002,7 @@ document.addEventListener('click', async e=>{
     case 'varphoto': { readVariantForm(); const st=sheetState; pickPhoto({itemId:st.itemId, variantId:st.v.id, then:()=>{ sheetState=st; sheetVariant(st.itemId, null, st); }}, !!d.cam); break; }
     case 'wloc': { whereSync(); const o=whereTarget(); if(o.loc!==d.v){ o.points=[]; } o.loc = o.loc===d.v ? '' : d.v; whereRedraw(); break; }
     case 'wpt': { whereSync(); const o=whereTarget(); const set=new Set(o.points||[]); set.has(d.v)?set.delete(d.v):set.add(d.v); o.points=[...set].sort((a,b)=>collator.compare(a,b)); whereRedraw(); break; }
+    case 'wset': { whereSync(); whereTarget().pset = d.v; whereRedraw(); break; }
     case 'wclear': { whereSync(); whereTarget().points=[]; whereRedraw(); break; }
     case 'vtake': { syncLogDraft(); sheetState.draft.takeVar = d.v; sheetState.draft.takeStock = true; drawLog(); break; }
     case 'stocktake': ui.inStocktake = !ui.inStocktake; render(); break;
@@ -1244,7 +1294,13 @@ async function start(){
   const OLD = '2000-01-01T00:00:00.000Z';
   if(!S.cats.length){ S.cats = DEFAULT_CATS.map((c,i)=>({id:c[0], name:c[1], color:c[2], order:i, updatedAt:OLD})); await put('meta', S.cats, 'cats'); }
   if(!S.locs.length){ S.locs = [['l1','Parlour 1','P1'],['l2','Parlour 2','P2'],['l3','Dairy & milk tanks','Dairy'],['l4','Farm / site','Site']].map((l,i)=>({id:l[0], name:l[1], short:l[2], order:i, updatedAt:OLD})); await put('meta', S.locs, 'locs'); }
-  let mig = false; for(const id of ['l1','l2']){ const l=LOC(id); if(l && !('points' in l)){ l.points = {rows:['Left','Right'], count:16}; mig = true; } }
+  let mig = false;
+  for(const l of S.locs){ if(l.pointSets) continue;
+    const isDefault = !l.points || (l.points.count===16 && (l.points.rows||[]).join()==='Left,Right');
+    if(PARLOUR_LAYOUTS[l.id] && isDefault) l.pointSets = JSON.parse(JSON.stringify(PARLOUR_LAYOUTS[l.id]));
+    else if(l.points && l.points.count) l.pointSets = [{id:'cl', name:'Clusters', rows:l.points.rows, count:l.points.count}];
+    else l.pointSets = [];
+    delete l.points; mig = true; }
   if(mig) await put('meta', S.locs, 'locs');
   needRebuild = true; render();
   if('serviceWorker' in navigator && (location.protocol==='https:' || location.hostname==='localhost')){

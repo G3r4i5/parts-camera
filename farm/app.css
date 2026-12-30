@@ -232,3 +232,4 @@ details.more summary{cursor:pointer;color:var(--accent);font-weight:600;padding:
 .pts{display:flex;flex-wrap:wrap;gap:5px;flex:1}
 .pts button{width:40px;height:38px;border:1px solid var(--line);background:var(--surface);border-radius:6px;font:600 14px var(--f-mono);color:var(--ink-2)}
 .pts button.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.pts .pair{display:inline-flex;gap:3px;padding:2px;border:2px dashed var(--ink-3);border-radius:8px}
