@@ -2,7 +2,7 @@
    Everything is stored on the phone (IndexedDB). Google Drive is an optional backup
    that photos and data are sent to when there is signal. */
 'use strict';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const $ = (s, r=document) => r.querySelector(s);
 const $$ = (s, r=document) => [...r.querySelectorAll(s)];
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -586,19 +586,20 @@ function ptLabel(loc, ids, it){ if(!ids || !ids.length) return '';
   return out.join(' · ');
 }
 const singular = n => /ies$/i.test(n) ? n.replace(/ies$/i,'y') : /s$/i.test(n) ? n.slice(0,-1) : n;
-function whereText(o){ const bits=[]; if(o.loc && LOC(o.loc)) bits.push(LOC(o.loc).short||LOC(o.loc).name); const it=o.itemId?S.items.get(o.itemId):null; const pl=ptLabel(o.loc, o.points, it); if(pl) bits.push(pl); if(o.pos) bits.push(o.pos); return bits.join(' · '); }
+function whereText(o){ const bits=[]; if(o.loc && LOC(o.loc)) bits.push(LOC(o.loc).short||LOC(o.loc).name); const it=o.itemId?S.items.get(o.itemId):null; const pl=ptLabel(o.loc, o.points, it); if(pl) bits.push(pl); else if(o.pset==='none' && o.loc) bits.push('General'); if(o.pos) bits.push(o.pos); return bits.join(' · '); }
 function defaultSet(sets, it){ if(!sets.length) return null; const c = it ? itemCat(it) : '';
   const want = c==='feed' ? /bay|feed/i : /cluster|point/i; return (sets.find(x=>want.test(x.name)) || sets[0]).id; }
 function whereHTML(o, it){
   const opts = it && itemLocs(it).length ? itemLocs(it) : locs().map(l=>l.id);
   const sets = o.loc ? setsOf(o.loc) : [], sel = new Set(o.points||[]);
-  if(sets.length && !sets.some(x=>x.id===o.pset)) o.pset = defaultSet(sets, it);
+  if(sets.length && o.pset!=='none' && !sets.some(x=>x.id===o.pset)) o.pset = defaultSet(sets, it);
   const ps = sets.find(x=>x.id===o.pset);
   let h = `<div class="sec"><h2>Where</h2></div>`;
   if(opts.length>1 || !o.loc) h += `<div class="seg">${opts.map(id=>`<button class="${o.loc===id?'on':''}" data-act="wloc" data-v="${id}">${esc((LOC(id)||{}).name||'')}</button>`).join('')}</div>`;
   else h += `<p class="fine" style="margin:0">${esc((LOC(o.loc)||{}).name||'')}</p>`;
+  if(sets.length) h += `<div class="seg" style="margin-top:8px">${sets.map(x=>{ const n=[...sel].filter(id=>id.startsWith(x.id+':')).length; return `<button class="${ps&&x.id===ps.id?'on':''}" data-act="wset" data-v="${x.id}">${esc(x.name)}${n?` (${n})`:''}</button>`; }).join('')}<button class="${o.pset==='none'?'on':''}" data-act="wset" data-v="none">General / other part</button></div>`;
+  if(sets.length && o.pset==='none') h += `<p class="fine">Not one of the ${esc(sets.map(x=>x.name.toLowerCase()).join(' or '))}: a part for the ${esc((LOC(o.loc)||{}).name||'place')} as a whole. Use “Exact spot” to say where.</p>`;
   if(ps){
-    if(sets.length>1) h += `<div class="seg" style="margin-top:8px">${sets.map(x=>{ const n=[...sel].filter(id=>id.startsWith(x.id+':')).length; return `<button class="${x.id===ps.id?'on':''}" data-act="wset" data-v="${x.id}">${esc(x.name)}${n?` (${n})`:''}</button>`; }).join('')}</div>`;
     const pairs = ps.pair && it && itemCat(it)==='pul';
     h += `<p class="fine">Which ${esc(ps.name.toLowerCase())}? Tap all that apply.${pairs?' Dotted boxes = clusters that share a pulsator.':''}${ps.note?` <span class="muted">${esc(ps.note)}</span>`:''}</p>`;
     if(sel.size) h += `<p class="fine" style="margin-top:-2px"><b>${esc(ptLabel(o.loc,[...sel], it))}</b></p>`;
@@ -734,10 +735,10 @@ async function saveLogSheet(){
   syncLogDraft(); const d = sheetState.draft, it = ITEM(d.itemId);
   if((it.tasks||[]).length && !d.taskIds.length && d.result!=='bad'){ toast('Tick at least one check.'); return; }
   const by = S.settings.name||'';
-  const log = {id:d.id, itemId:d.itemId, taskIds:d.taskIds, kind:'check', result:d.result, note:(d.note||'').trim(), at:new Date(d.at).toISOString(), by, loc:d.loc||'', points:d.points||[], pos:d.pos||''};
+  const log = {id:d.id, itemId:d.itemId, taskIds:d.taskIds, kind:'check', result:d.result, note:(d.note||'').trim(), at:new Date(d.at).toISOString(), by, loc:d.loc||'', points:d.points||[], pos:d.pos||'', pset:d.pset==='none'?'none':''};
   d.saved = true;
   await saveLog(log);
-  if(d.result==='bad'){ await saveLog({id:uid(), itemId:d.itemId, kind:'fault', status:'open', urgency:'week', note:log.note || 'Found faulty during check', at:log.at, by, fromLog:log.id, loc:log.loc, points:log.points, pos:log.pos}); }
+  if(d.result==='bad'){ await saveLog({id:uid(), itemId:d.itemId, kind:'fault', status:'open', urgency:'week', note:log.note || 'Found faulty during check', at:log.at, by, fromLog:log.id, loc:log.loc, points:log.points, pos:log.pos, pset:log.pset}); }
   const tk = d.takeStock ? (variantsOf(it).length ? stockOf(it, d.takeVar) : it.stock) : null;
   if(tk && tk.qty!=null){ tk.qty = Math.max(0, tk.qty-1); await saveItem(it); await saveLog({id:uid(), itemId:it.id, kind:'stock', at:nowISO(), by, note:`${tk.name?tk.name+': ':''}Used 1 (replaced). ${tk.qty} left`}); }
   closeSheet(); render(); toast('Check saved', [['Undo', ()=>undoLog(log.id)]]);
@@ -752,7 +753,7 @@ async function quickDone(itemId, taskId, rowLoc){
   toast(`Done: ${t.what}`, [['Add note', ()=>{ sheetLogEdit(log.id); }], ['Undo', ()=>undoLog(log.id)]]);
 }
 async function undoLog(id, quiet){ const l=S.logs.get(id); if(!l) return; l.deleted=true; await saveLog(l); render(); if(!quiet) toast('Removed'); else toast('Tick removed'); }
-function sheetLogEdit(id){ const l=S.logs.get(id); if(!l) return; sheetState={kind:'log', draft:{id:l.id, itemId:l.itemId, taskIds:l.taskIds||[], result:l.result, note:l.note, at:new Date(l.at), saved:true, existing:true, loc:l.loc||'', points:l.points||[], pos:l.pos||''}}; drawLog(); }
+function sheetLogEdit(id){ const l=S.logs.get(id); if(!l) return; sheetState={kind:'log', draft:{id:l.id, itemId:l.itemId, taskIds:l.taskIds||[], result:l.result, note:l.note, at:new Date(l.at), saved:true, existing:true, loc:l.loc||'', points:l.points||[], pos:l.pos||'', pset:l.pset||''}}; drawLog(); }
 
 function sheetFault(itemId, faultId){
   const it0 = itemId ? ITEM(itemId) : null;
@@ -1002,7 +1003,7 @@ document.addEventListener('click', async e=>{
     case 'varphoto': { readVariantForm(); const st=sheetState; pickPhoto({itemId:st.itemId, variantId:st.v.id, then:()=>{ sheetState=st; sheetVariant(st.itemId, null, st); }}, !!d.cam); break; }
     case 'wloc': { whereSync(); const o=whereTarget(); if(o.loc!==d.v){ o.points=[]; } o.loc = o.loc===d.v ? '' : d.v; whereRedraw(); break; }
     case 'wpt': { whereSync(); const o=whereTarget(); const set=new Set(o.points||[]); set.has(d.v)?set.delete(d.v):set.add(d.v); o.points=[...set].sort((a,b)=>collator.compare(a,b)); whereRedraw(); break; }
-    case 'wset': { whereSync(); whereTarget().pset = d.v; whereRedraw(); break; }
+    case 'wset': { whereSync(); const o=whereTarget(); o.pset = d.v; if(d.v==='none') o.points=[]; whereRedraw(); break; }
     case 'wclear': { whereSync(); whereTarget().points=[]; whereRedraw(); break; }
     case 'vtake': { syncLogDraft(); sheetState.draft.takeVar = d.v; sheetState.draft.takeStock = true; drawLog(); break; }
     case 'stocktake': ui.inStocktake = !ui.inStocktake; render(); break;
